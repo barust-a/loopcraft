@@ -255,4 +255,43 @@ mod tests {
         assert_eq!(run(&mut s, "pattern.splitByChannel", json!({"pattern": 2}))["patterns"], json!([4, 5]));
         assert_eq!((s.project.clips == before, s.project.patterns[4].notes.len(), s.project.patterns[5].notes.len()), (true, 1, 1));
     }
+
+    /// Split and place puts a clip of each channel's pattern wherever the original played, one
+    /// lane each, and one undo brings the original clips back.
+    #[test]
+    fn splitting_and_placing_replaces_each_clip_with_one_per_channel() {
+        let mut s = session();
+        let bar = s.project.bar_ticks();
+        run(&mut s, "playlist.removeClip", json!({"clip": 2}));
+        for start in [bar, 5 * bar] {
+            run(&mut s, "playlist.addClip", json!({"pattern": 2, "track": 3, "start": start}));
+        }
+        // Track 4 is taken at bar 6: that bar's second lane is the next one down.
+        run(&mut s, "playlist.addClip", json!({"pattern": 1, "track": 4, "start": 5 * bar}));
+        let (clips, tracks) = (s.project.clips.clone(), s.project.tracks.len());
+        assert_eq!(run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 2})), json!({"patterns": [4, 5], "clips": 4}));
+        // The original's clips went; the others stay as they were.
+        assert_eq!(s.project.clips[..3], [clips[0].clone(), clips[1].clone(), clips[4].clone()]);
+        let placed = &s.project.clips[3..];
+        let at: Vec<(usize, u32, ClipSource)> = placed.iter().map(|c| (c.track, c.start, c.source.clone())).collect();
+        let pattern = |index| ClipSource::Pattern { index };
+        assert_eq!(at, [(3, bar, pattern(4)), (4, bar, pattern(5)), (3, 5 * bar, pattern(4)), (5, 5 * bar, pattern(5))]);
+        assert!(placed.iter().all(|c| c.len == clips[2].len));
+        // Each bar plays each channel once, from a pattern of its own.
+        let channel = |i: usize| s.project.channels[i].id;
+        let only = |i: usize| s.project.patterns[i].notes.keys().copied().collect::<Vec<_>>();
+        assert_eq!((only(4), only(5)), (vec![channel(0)], vec![channel(1)]));
+        assert_eq!(s.project.tracks.len(), tracks);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.project.clips == clips, s.project.patterns.len()), (true, 4));
+        // A pattern with no notes leaves its clips where they are.
+        assert_eq!(run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 1})), json!({"patterns": [], "clips": 0}));
+        assert!(s.project.clips == clips);
+        // A locked track takes none of them, and a playlist with no clear lane left grows one.
+        s.edit().tracks[3].locked = true;
+        s.edit().tracks.truncate(6);
+        run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 2}));
+        let at: Vec<(usize, u32)> = s.project.clips[3..].iter().map(|c| (c.track, c.start)).collect();
+        assert_eq!((at, s.project.tracks.len()), (vec![(4, bar), (5, bar), (5, 5 * bar), (6, 5 * bar)], 7));
+    }
 }

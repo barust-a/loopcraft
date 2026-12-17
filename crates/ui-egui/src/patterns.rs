@@ -11,12 +11,13 @@ use crate::{LoopcraftApp, widgets};
 const MENU: &str = "pattern.picker.menu";
 /// The entries of a line's menu that run a command on its pattern: label (its item id is that in
 /// camel case, as in every menu) and command.
-const ITEMS: [(&str, &str); 6] = [
+const ITEMS: [(&str, &str); 7] = [
     ("Clone", "pattern.clone"),
     ("Move up", "pattern.moveUp"),
     ("Move down", "pattern.moveDown"),
     ("Merge with next", "pattern.merge"),
     ("Split by channel", "pattern.splitByChannel"),
+    ("Split by channel and place", "pattern.splitByChannelAndPlace"),
     ("Delete", "pattern.remove"),
 ];
 

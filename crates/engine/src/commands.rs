@@ -162,7 +162,10 @@ pub const CORE: &[Command] = &[
     cmd("pattern.moveDown", "Move down", "Patterns/Move down", "", "pattern?", |s, p| pattern_move(s, p, false)),
     cmd("pattern.transpose", "Transpose", "", "", "pattern?, semitones", pattern_transpose),
     cmd("pattern.randomColor", "Random color", "Patterns/Random color", "", "pattern?", pattern_random_color),
-    cmd("pattern.splitByChannel", "Split by channel", "Patterns/Split by channel", "", "pattern?", pattern_split),
+    cmd("pattern.splitByChannel", "Split by channel", "Patterns/Split by channel", "", "pattern?", |s, p| pattern_split(s, p, false)),
+    cmd("pattern.splitByChannelAndPlace", "Split by channel and place", "Patterns/Split by channel and place", "", "pattern?", |s, p| {
+        pattern_split(s, p, true)
+    }),
     cmd("pattern.clone", "Clone", "Patterns/Clone", "Ctrl+B", "pattern?", pattern_clone),
     cmd("pattern.remove", "Delete", "Patterns/Delete", "", "pattern?", pattern_remove),
     cmd("pattern.clear", "Clear", "Patterns/Clear", "", "pattern?", pattern_clear),
@@ -1187,9 +1190,11 @@ fn pattern_random_color(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// One new pattern per channel that has notes; playlist clips of the original are left alone.
-fn pattern_split(s: &mut Session, p: &Value) -> Result<Value> {
+/// One new pattern per channel that has notes. The original stays; with `place`, each of its clips
+/// in the playlist gives way to one clip per new pattern, at the same time, on lanes from its own track down.
+fn pattern_split(s: &mut Session, p: &Value, place: bool) -> Result<Value> {
     let source = pattern_mut(s, p)?.clone();
+    let was = ClipSource::Pattern { index: index(p, "pattern", s.pattern)? };
     let project = s.edit();
     let mut made = Vec::new();
     for (id, notes) in source.notes.iter().filter(|(_, notes)| !notes.is_empty()) {
@@ -1197,7 +1202,37 @@ fn pattern_split(s: &mut Session, p: &Value) -> Result<Value> {
         project.patterns.push(Pattern { name, color: source.color, notes: [(*id, notes.clone())].into_iter().collect(), bars: source.bars });
         made.push(project.patterns.len() - 1);
     }
-    Ok(json!({"patterns": made}))
+    let mut placed = 0;
+    // (A pattern with no notes makes nothing to put in its clips' place: they stay.)
+    if place && !made.is_empty() {
+        let (taken, kept) = std::mem::take(&mut project.clips).into_iter().partition(|c| c.source == was);
+        project.clips = kept;
+        for clip in taken {
+            for &index in &made {
+                let track = split_lane(project, &clip);
+                project.clips.push(Clip { track, source: ClipSource::Pattern { index }, ..clip.clone() });
+                placed += 1;
+            }
+        }
+    }
+    Ok(json!({"patterns": made, "clips": placed}))
+}
+
+/// The track a clip split from `clip` goes on: the first from `clip`'s own down that is not
+/// locked, sounds as that one does and holds nothing while the clip plays; failing that, a track
+/// added at the end; with the playlist full, `clip`'s own.
+fn split_lane(project: &mut Project, clip: &Clip) -> usize {
+    let audible = project.track_audible(clip.track);
+    let clear = |t: usize| !project.clips.iter().any(|c| c.track == t && c.start < clip.end() && c.end() > clip.start);
+    let open = (clip.track..project.tracks.len())
+        .find(|t| project.tracks.get(*t).is_some_and(|track| !track.locked) && project.track_audible(*t) == audible && clear(*t));
+    open.or_else(|| {
+        (project.tracks.len() < loopcraft_project::MAX_TRACKS).then(|| {
+            project.tracks.push(Track::default());
+            project.tracks.len() - 1
+        })
+    })
+    .unwrap_or(clip.track)
 }
 
 fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {

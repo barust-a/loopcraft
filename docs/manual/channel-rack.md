@@ -59,6 +59,7 @@ selector's list in the toolbar: click the pattern name, then right-click a patte
 | Move up, Move down | Moves it one place. Dragging a pattern in the list moves it to any place |
 | Merge with next | Adds the next pattern's notes to this one and removes the next. Notes in the same place are both kept. Clips of the removed pattern play the merged one |
 | Split by channel | Makes one new pattern for each channel that has notes. The original and the playlist stay as they are |
+| Split by channel and place | Splits the same way, then puts the new patterns where the original played: each of its playlist clips gives way to one clip per channel at the same time, on that clip's track and the free tracks below it. The original pattern stays in the list |
 | Delete | Removes the pattern and its playlist clips. A project always keeps one pattern |
 
 The Patterns menu also has:
