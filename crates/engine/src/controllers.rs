@@ -56,7 +56,12 @@ pub const COMMANDS: &[Command] = &[
         "on? (toggles when omitted), fps? (24|25|30 frames a second, non-drop; switches it on)",
         timecode,
     ),
-    cmd("options.midiPickup", "Controller pickup", "Options/Controller pickup", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_pickup)),
+    // Saved with the preferences at once, as Settings saves them.
+    cmd("options.midiPickup", "Controller pickup", "Options/Controller pickup", "", ON, |s, p| {
+        let on = flag(p, "on").unwrap_or(!s.controllers.switches.midi_pickup);
+        crate::bounce::sub(s, "options.set", &json!({"midi_pickup": on}))?;
+        Ok(json!({"on": on}))
+    }),
     cmd("options.multilink", "Multilink to controllers", "Options/Multilink to controllers", "", ON, multilink),
     cmd("view.remoteControl", "Remote control", "View/Remote control", "", OPEN, |s, p| toggle(s, p, |v| &mut v.remote_control)),
     cmd("view.touchController", "Touch controller", "View/Touch controller", "", OPEN, |s, p| toggle(s, p, |v| &mut v.touch_controller)),
@@ -155,6 +160,9 @@ pub struct Controllers {
     /// while it waits to pick the parameter up.
     #[serde(skip)]
     heard: HashMap<(u8, u8), (Target, f32, Option<f32>)>,
+    /// The project's links as `heard` last followed them ([`follow_links`]).
+    #[serde(skip)]
+    links: Vec<ControllerLink>,
 }
 
 impl Controllers {
@@ -253,6 +261,7 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
 /// Follows the command that just ran: a parameter it set is the last tweaked one, and with
 /// multilink on it waits for a controller.
 pub(crate) fn tweaked(s: &mut Session, id: &str, p: &Value) {
+    follow_links(s);
     let Some(target) = target_of(s, id, p) else { return };
     let Ok((label, _)) = describe(s, &target) else { return };
     if s.controllers.multilink {
@@ -266,6 +275,18 @@ pub(crate) fn tweaked(s: &mut Session, id: &str, p: &Value) {
         // Its own command: an undo step, and at the renderer. What waited may be gone by now: then nothing is linked.
         let _gone = s.execute("mixer.linkEffect", &json!({"insert": insert, "slot": slot, "target": target}));
     }
+}
+
+/// A controller whose link changed (linked, relinked, unlinked, or by undo or redo, even back to
+/// what it was) starts its pickup over: what it sent before was sent to another link.
+fn follow_links(s: &mut Session) {
+    let c = &mut s.controllers;
+    if c.links == s.project.controllers {
+        return;
+    }
+    let link = |links: &[ControllerLink], source: (u8, u8)| links.iter().find(|l| (l.channel, l.cc) == source).map(|l| l.target.clone());
+    c.heard.retain(|source, _| link(&c.links, *source) == link(&s.project.controllers, *source));
+    c.links.clone_from(&s.project.controllers);
 }
 
 pub(crate) fn last_tweaked(s: &Session) -> Result<Target> {
@@ -420,6 +441,8 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
         connect(s, link)?;
         // A new link is worth saving, whether or not this move reaches its parameter.
         s.dirty = true;
+        // Followed now, so this move is the first the new link hears.
+        follow_links(s);
     }
     let Some(target) = s.project.controllers.iter().find(|l| (l.channel, l.cc) == (channel, cc)).map(|l| l.target.clone()) else {
         return Ok(json!({"linked": false}));
@@ -617,6 +640,8 @@ mod tests {
         run(&mut s, "options.midiRemote", json!({"on": true}));
         assert_eq!(run(&mut s, "options.midiPickup", json!({})), json!({"on": true}));
         assert_eq!((s.controllers.checked("options.midiPickup"), &s.inspect()["controllers"]["midi_pickup"]), (Some(true), &json!(true)));
+        crate::prefs::reload();
+        assert!(crate::prefs::stored().controllers.midi_pickup, "saved for the next run");
         s.edit().apply_automation(&fader, 0.75);
 
         // Below the fader it holds; across it the controller takes over and the fader follows.
@@ -671,8 +696,29 @@ mod tests {
         run(&mut s, "controller.input", json!({"cc": 8, "value": 0.8}));
         assert_eq!(at(&s, &b), 0.8);
 
+        // A link changed and changed back between moves (relinked, then undone; redone, then
+        // undone again) starts the pickup over: the first move after it holds.
+        let (c, d) = (Target::InsertVolume { insert: 4 }, Target::InsertVolume { insert: 5 });
+        s.edit().apply_automation(&c, 0.75);
+        s.edit().apply_automation(&d, 0.75);
+        run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 4}, "cc": 10}));
+        run(&mut s, "controller.input", json!({"cc": 10, "value": 0.75}));
+        run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 5}, "cc": 10}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "controller.input", json!({"cc": 10, "value": 0.1}));
+        assert_eq!(at(&s, &c), 0.75, "held after the undo");
+        run(&mut s, "controller.input", json!({"cc": 10, "value": 0.8}));
+        assert_eq!(at(&s, &c), 0.8, "a crossing takes it over");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        // Back where the controller left it; still, the link changed since.
+        assert_eq!(at(&s, &c), 0.8);
+        run(&mut s, "controller.input", json!({"cc": 10, "value": 0.1}));
+        assert_eq!(at(&s, &c), 0.8, "held after the redo and undo");
+
         // With pickup off the first move takes effect at once.
         run(&mut s, "options.midiPickup", json!({}));
+        assert!(!crate::prefs::stored().controllers.midi_pickup);
         cc(&mut s, 0.4);
         assert_eq!(s.project.channels[0].volume, 0.4);
     }

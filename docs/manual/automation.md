@@ -52,6 +52,25 @@ The point menu:
 | Copy value, Paste value | |
 | Delete | |
 
+## Merging clips
+
+Select automation clips of one parameter that follow each other, each starting where the one before
+ends (on one track or on several), open the menu of one of them and choose **Merge selected clips**.
+One new clip takes their place on the first clip's track: its curve is what each of them played, at
+the same song positions, and it drives the first clip's parameter. Where two clips meet at the same
+level the new curve has a single point.
+
+The curves of the clips you merged stay as they were, so their other placements in the playlist play
+on unchanged. Undo brings the clips back. Clips with a gap between them, overlapping clips, clips of
+different parameters, a muted clip next to one that is not, clips on a muted track next to ones on a
+track that plays, and a clip with its LFO on are not merged. Neither is a clip that starts or ends
+inside a curved or stepped stretch of its curve (move that edge onto a point first), nor clips that
+another playing clip of the same parameter plays over in one place and under in another, which one
+clip cannot reproduce. Tempo clips are merged only while every tempo clip in the playlist, merged or
+not, is made of straight lines and holds (and has no LFO on): song time under a curved or stepped
+tempo stretch is worked out in steps between the clips' edges and points, which a merge moves, so the
+song's timing could change.
+
 ## The automation editor
 
 Double-click a clip, or open its menu (the triangle at its top right) and choose **Edit curve…**,
@@ -116,7 +135,8 @@ controller. From then on that controller moves the parameter. The hint bar says 
   controller; move one for each, in the same order.
 - **Options ▸ Controller pickup**: a linked knob or fader leaves its parameter where it stands until
   you move the control to the parameter's value (or across it); from then on the parameter follows.
-  This holds for a link just learned too: the move that links it does not move the parameter.
+  This holds for a link just learned too: the move that links it is the first the pickup hears, and
+  moves the parameter only if the control is already at the parameter's value.
   Change the parameter another way and the controller picks it up again the same way. While off, the
   first move takes effect at once. The setting is remembered between runs.
 - The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they
