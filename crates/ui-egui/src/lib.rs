@@ -1879,8 +1879,12 @@ impl LoopcraftApp {
                         // in between (that can change what the rest of the sweep moves). With pickup
                         // on every message counts: a sweep across a parameter's value picks it up.
                         let at = (control.channel, control.cc, routing.learned);
-                        let pickup = self.session.controllers.switches.midi_pickup;
-                        match moved.iter_mut().find(|(m, learned)| !pickup && (m.channel, m.cc, *learned) == at) {
+                        let earlier = if self.session.controllers.switches.midi_pickup {
+                            None
+                        } else {
+                            moved.iter_mut().find(|(m, learned)| (m.channel, m.cc, *learned) == at)
+                        };
+                        match earlier {
                             Some(m) => m.0 = control,
                             None => moved.push((control, routing.learned)),
                         }

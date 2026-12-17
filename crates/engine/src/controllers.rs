@@ -150,10 +150,11 @@ pub struct Controllers {
     pub linking: Option<(usize, usize)>,
     /// The tempo last heard from an external clock, once one has been followed.
     pub clock_in: Option<f32>,
-    /// Per controller (MIDI channel, controller number): the value it last sent, and the parameter
-    /// its last move took over with the level (0–1) it left it at, `None` while it waits to pick one up.
+    /// Per controller (MIDI channel, controller number): the parameter it was linked to when it
+    /// last sent, the value it sent, and the level (0–1) its move left the parameter at, `None`
+    /// while it waits to pick the parameter up.
     #[serde(skip)]
-    heard: HashMap<(u8, u8), (f32, Option<(Target, f32)>)>,
+    heard: HashMap<(u8, u8), (Target, f32, Option<f32>)>,
 }
 
 impl Controllers {
@@ -417,23 +418,24 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(link) = s.controllers.learn(&s.project, (channel, cc)) {
         connect(s, link)?;
+        // A new link is worth saving, whether or not this move reaches its parameter.
+        s.dirty = true;
     }
     let Some(target) = s.project.controllers.iter().find(|l| (l.channel, l.cc) == (channel, cc)).map(|l| l.target.clone()) else {
         return Ok(json!({"linked": false}));
     };
-    // Where it left another parameter (before a relink, an undo or a redo) says nothing of this one.
-    let (before, left) = s
-        .controllers
-        .heard
-        .get(&(channel, cc))
-        .map_or((None, None), |(before, left)| (Some(*before), left.as_ref().filter(|(owned, _)| *owned == target).map(|(_, level)| *level)));
+    // What it sent to another parameter (before a link, a relink, an undo or a redo) says nothing of this one.
+    let (before, left) = match s.controllers.heard.get(&(channel, cc)) {
+        Some((heard, before, left)) if *heard == target => (Some(*before), *left),
+        _ => (None, None),
+    };
     if s.controllers.switches.midi_pickup && !picks_up(s.project.automation_level(&target), before, left, value) {
-        s.controllers.heard.insert((channel, cc), (value, None));
+        s.controllers.heard.insert((channel, cc), (target.clone(), value, None));
         return Ok(json!({"linked": true, "target": target, "pickup": true}));
     }
     s.edit().apply_automation(&target, value);
-    let left = s.project.automation_level(&target).map(|level| (target.clone(), level));
-    s.controllers.heard.insert((channel, cc), (value, left));
+    let left = s.project.automation_level(&target);
+    s.controllers.heard.insert((channel, cc), (target.clone(), value, left));
     // Not an undo step (see the module notes), but still a change worth saving.
     s.dirty = true;
     Ok(json!({"linked": true, "target": target}))
@@ -642,22 +644,31 @@ mod tests {
 
         // Undo bringing back an older link: what the controller took over was the other parameter.
         let (a, b) = (Target::InsertVolume { insert: 2 }, Target::InsertVolume { insert: 3 });
-        let at = |s: &Session, target: &Target| s.project.automation_level(target).unwrap();
+        // To the precision of the fader's curve.
+        let at = |s: &Session, target: &Target| (s.project.automation_level(target).unwrap() * 1e4).round() / 1e4;
         s.edit().apply_automation(&a, 0.75);
         s.edit().apply_automation(&b, 0.75);
         run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 2}, "cc": 8}));
         run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 3}, "cc": 8}));
         run(&mut s, "controller.input", json!({"cc": 8, "value": 0.75}));
+        run(&mut s, "controller.input", json!({"cc": 8, "value": 0.9}));
+        assert_eq!(at(&s, &b), 0.9);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project.controllers.iter().find(|l| l.cc == 8).map(|l| &l.target), Some(&a));
         run(&mut s, "controller.input", json!({"cc": 8, "value": 0.1}));
-        assert_eq!(at(&s, &a), 0.75, "held until the controller reaches it");
+        assert_eq!(at(&s, &a), 0.75, "what it sent to the other parameter is no crossing of this one");
+        run(&mut s, "controller.input", json!({"cc": 8, "value": 0.9}));
+        assert_eq!(at(&s, &a), 0.9, "a crossing after it takes it over");
 
-        // The move that learns a link is the first the pickup hears: the parameter holds until it is crossed.
+        // The move that learns a link is the first the pickup hears: the parameter holds until it is
+        // crossed, and the new link is still worth saving.
+        assert_eq!(at(&s, &b), 0.75);
+        s.dirty = false;
         run(&mut s, "controller.learn", json!({"target": {"type": "insert-volume", "insert": 3}}));
-        assert_eq!(run(&mut s, "controller.input", json!({"cc": 9, "value": 0.1}))["pickup"], json!(true));
-        assert_eq!((s.project.controllers.iter().find(|l| l.cc == 9).map(|l| &l.target), at(&s, &b)), (Some(&b), 0.75));
-        run(&mut s, "controller.input", json!({"cc": 9, "value": 0.8}));
+        assert_eq!(run(&mut s, "controller.input", json!({"cc": 8, "value": 0.1}))["pickup"], json!(true));
+        assert_eq!((s.project.controllers.iter().find(|l| l.cc == 8).map(|l| &l.target), at(&s, &b)), (Some(&b), 0.75));
+        assert!(s.dirty);
+        run(&mut s, "controller.input", json!({"cc": 8, "value": 0.8}));
         assert_eq!(at(&s, &b), 0.8);
 
         // With pickup off the first move takes effect at once.
