@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use loopcraft_audio::channel::{self, Event, Played, Tone};
-use loopcraft_project::{Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, Note, PPQ, STEP, Target, Tick};
+use loopcraft_project::{Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, MarkerKind, Note, PPQ, STEP, Target, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -592,7 +592,14 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     if project.channels.iter().any(|c| c.settings.layer.contains(&live.id)) {
         return Err(bad(format!("channel {ch} is layered under another channel, whose notes its arpeggiator also plays")));
     }
-    if project.automation.iter().any(|a| matches!(a.target, Target::ChannelSetting { channel, .. } if channel == live.id)) {
+    // (An automation clip changes playback only where the song plays it.)
+    let automated = |of: &dyn Fn(&Target) -> bool| {
+        project.all_clips().filter(|c| !c.muted && project.track_audible(c.track)).any(|c| match c.source {
+            ClipSource::Automation { index } => project.automation.get(index).is_some_and(|a| of(&a.target)),
+            _ => false,
+        })
+    };
+    if automated(&|t| matches!(t, Target::ChannelSetting { channel, .. } if *channel == live.id)) {
         return Err(bad(format!("channel {ch}'s settings are automated: its arpeggio plays differently in the song")));
     }
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
@@ -656,21 +663,35 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes or swing would play them differently"
         )));
     }
-    // Arp is the channel's own: its chords in the other patterns must play as they do without it.
+    // Arp is the channel's own: its notes in the other patterns, left as they are, must play exactly as
+    // they do without it.
     let elsewhere = project.patterns.iter().enumerate().filter(|(i, _)| *i != pattern).filter_map(|(_, pat)| pat.notes.get(&live.id));
-    if elsewhere.into_iter().any(|other| !alike(&off, &heard(&project.channels, ch, live.id, other, swing, ms), &heard(&off, ch, live.id, other, swing, ms))) {
+    if elsewhere.into_iter().any(|other| heard(&project.channels, ch, live.id, other, swing, ms) != heard(&off, ch, live.id, other, swing, ms)) {
         return Err(bad(format!("channel {ch}'s arpeggiator also plays its notes in other patterns, which switching it off would change")));
     }
     // A chord plays its whole arpeggio when it plays (swing and time shift applied) inside the pattern's
-    // loop or a playlist clip of it; a written note only when it does. Every step must be on the same
-    // side as its chord.
+    // loop or the part of a playlist clip of it the song plays; a written note only when it does. Every
+    // step must be on the same side as its chord.
     let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
-    let mut clips = project.all_clips().filter(|c| matches!(c.source, ClipSource::Pattern { index } if index == pattern)).peekable();
+    let clips: Vec<_> = project.all_clips().filter(|c| matches!(c.source, ClipSource::Pattern { index } if index == pattern)).collect();
     // A tempo curve moves the written notes against an arpeggio timed from its chord's start.
-    if clips.peek().is_some() && project.automation.iter().any(|a| matches!(a.target, Target::Tempo)) {
+    if !clips.is_empty() && automated(&|t| matches!(t, Target::Tempo)) {
         return Err(bad(format!("the song's tempo is automated: pattern {pattern}'s arpeggio would play its steps at other times as notes")));
     }
-    let windows = std::iter::once((0, old_len)).chain(clips.map(|c| (c.offset, c.offset.saturating_add(c.len))));
+    // The song plays a clip up to its end marker, and over and over inside a loop: the one set, or a
+    // loop marker's (from the marker before it).
+    let markers = &project.markers;
+    let end = markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min().unwrap_or(Tick::MAX);
+    let marker_loops =
+        markers.iter().filter(|m| m.kind == MarkerKind::Loop).map(|m| (markers.iter().map(|o| o.tick).filter(|t| *t < m.tick).max().unwrap_or(0), m.tick));
+    let regions: Vec<(Tick, Tick)> = std::iter::once((0, end)).chain(s.loop_range).chain(marker_loops).collect();
+    let played = clips.iter().flat_map(|c| {
+        regions.iter().filter_map(move |&(a, b)| {
+            let (from, to) = (a.max(c.start), b.min(c.start.saturating_add(c.len)));
+            (from < to).then(|| ((from - c.start).saturating_add(c.offset), (to - c.start).saturating_add(c.offset)))
+        })
+    });
+    let windows = std::iter::once((0, old_len)).chain(played);
     let split = |(a, b): (Tick, Tick)| {
         let inside = |t: Tick| (f64::from(a)..f64::from(b)).contains(&channel::start(live, t, swing, ms));
         chords.iter().any(|(at, steps)| written.get(steps.clone()).unwrap_or_default().iter().any(|n| inside(n.start) != inside(*at)))
@@ -1456,8 +1477,8 @@ mod tests {
         refused(&mut s, "a parent layer");
         // Automated settings play the arpeggio differently in the song than the stored ones write it.
         let mut s = pitched(&triad, json!({"arp": "up"}));
-        let (id, gate) = (s.project.channels[s.channel].id, ChannelSettings::FIELDS.iter().position(|f| f.desc.id == "gate").unwrap());
-        s.edit().automation.push(loopcraft_project::AutomationClip { target: Target::ChannelSetting { channel: id, setting: gate }, ..Default::default() });
+        let id = s.project.channels[s.channel].id;
+        run(&mut s, "automation.add", json!({"target": {"type": "channel-setting", "channel": id, "setting": "gate"}, "place": true}));
         refused(&mut s, "automated Length");
         // A chord the key range leaves silent has no arpeggio to write.
         refused(&mut pitched(&triad, json!({"arp": "up", "key_low": 72, "key_high": 84})), "a silent chord");
@@ -1479,8 +1500,27 @@ mod tests {
         // A tempo curve times written steps differently from an arpeggio timed from its chord.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         run(&mut s, "playlist.addClip", json!({"start": 0}));
-        s.edit().automation.push(loopcraft_project::AutomationClip { target: Target::Tempo, ..Default::default() });
+        let tempo = run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "place": true}))["clip"].as_u64().unwrap() as usize;
         refused(&mut s, "an automated tempo");
+        // A muted tempo clip changes nothing: the arpeggio is written.
+        s.edit().clips[tempo].muted = true;
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        assert_eq!(s.project.channels[s.channel].settings.arp(), 0, "written under a muted tempo curve");
+        // A loop of the song inside the clip never plays the chord, but would play the written steps after it.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        s.loop_range = Some((24, 96));
+        refused(&mut s, "a song loop inside the arpeggio");
+        // A note of another pattern keeps the length the arpeggio gave it, to the fraction of a tick.
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        run(&mut s, "note.add", json!({"start": 0, "len": 6, "key": 60}));
+        run(&mut s, "pattern.add", json!({}));
+        for (start, len, key) in triad {
+            run(&mut s, "note.add", json!({"start": start, "len": len, "key": key}));
+        }
+        run(&mut s, "channel.settings", json!({"arp": "up", "gate": 4, "arp_gate": 0.92}));
+        refused(&mut s, "another pattern's note length");
         // A chord near the end of a pattern set to one bar rings past its loop; written steps there never play.
         let mut s = pitched(&[(336, 96, 60), (336, 96, 64), (336, 96, 67)], json!({"arp": "up"}));
         let at = s.pattern;
