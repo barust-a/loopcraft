@@ -2159,8 +2159,9 @@ impl LoopcraftApp {
     }
 
     /// The hint bar at the end of the bar's lower row: the last error, a notice, the lead-in, the
-    /// chord the held keys sound, or what the control under the pointer does; at rest, the chord
-    /// the piano roll's selection sounds, or how far into the song the playhead is.
+    /// chord the held keys sound, the chord the piano roll's selection sounds (followed by what
+    /// the control under the pointer does), or what that control does; at rest, how far into the
+    /// song the playhead is.
     fn hint_bar(&self, p: &egui::Painter, well: Rect) {
         widgets::sunken(p, well, 5.0, t::INSET());
         let (text, color) = self.hint_text();
@@ -2182,10 +2183,12 @@ impl LoopcraftApp {
             (lead.to_string(), t::ACCENT())
         } else if let Some(chord) = loopcraft_engine::pianoroll::chord_name(self.held.iter().map(|h| h.0)) {
             (chord, t::ACCENT())
+        } else if let Some(chord) = self.selection_chord() {
+            // Ahead of the hover hint, which the grid under the pointer that selected it gives too.
+            let text = if self.hint_shown.is_empty() { chord } else { format!("{chord} · {}", self.hint_shown) };
+            (text, t::ACCENT())
         } else if !self.hint_shown.is_empty() {
             (self.hint_shown.clone(), t::TEXT())
-        } else if let Some(chord) = self.selection_chord() {
-            (chord, t::ACCENT())
         } else {
             let secs = self.session.secs_at(self.transport.tick);
             (format!("{}:{:02}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32, (secs.fract() * 100.0) as u32), t::TEXT_DIM())

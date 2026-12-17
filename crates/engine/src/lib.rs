@@ -297,6 +297,12 @@ impl Held {
         self.changed(now).is_some_and(|then| !same(&then, now))
     }
 
+    /// Whether the selection still points at what it did when last kept: not [`Self::stale`],
+    /// asked without keeping it for `now`.
+    pub fn holds(&self, now: &Arc<Project>, same: impl FnOnce(&Project, &Project) -> bool) -> bool {
+        self.0.as_ref().is_none_or(|then| Arc::ptr_eq(then, now) || same(then, now))
+    }
+
     /// The holder has brought the selection in line with the project as it is now.
     pub fn keep(&mut self, now: &Arc<Project>) {
         self.0 = Some(now.clone());

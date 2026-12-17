@@ -51,7 +51,10 @@ Bottom row:
   (<kbd>F6</kbd>), mixer (<kbd>F9</kbd>), browser (<kbd>Alt</kbd>+<kbd>F8</kbd>) and the plugin
   picker (<kbd>F8</kbd>). Lit means open.
 - **Hint bar**: while the pointer is on a control, what that control does; at rest, the time into
-  the song.
+  the song. It also names the chord you play or select: hold the keys of a major or minor triad
+  together on the typing keyboard or a MIDI keyboard and it reads, say, `C major`; select notes in
+  the piano roll that sound at the same time and their chord leads the bar while the roll is open.
+  The notes must overlap: the same three keys played or placed one after another name no chord.
 
   ![The hint bar explaining the tempo display while the pointer is on it](images/hint-bar.png)
 

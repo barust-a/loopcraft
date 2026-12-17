@@ -61,3 +61,15 @@ fn favourite_items_and_tags_are_kept_in_the_library_and_read_again_on_a_new_star
     }
     assert!(!s.can_undo(), "starring and tagging are not edits");
 }
+
+#[test]
+fn a_held_selection_holds_until_what_it_points_into_changes_and_asking_keeps_nothing() {
+    let mut held = crate::Held::default();
+    let then = std::sync::Arc::new(loopcraft_project::Project::default());
+    assert!(held.holds(&then, |_, _| false), "nothing kept yet");
+    held.keep(&then);
+    assert!(held.holds(&then, |_, _| false), "the project it was kept for");
+    let now = std::sync::Arc::new((*then).clone());
+    assert!(held.holds(&now, |_, _| true), "another project, the part it points into the same");
+    assert!(!held.holds(&now, |_, _| false) && !held.holds(&now, |_, _| false), "that part changed, however often asked");
+}

@@ -238,15 +238,18 @@ impl LoopcraftApp {
         (self.session.revision, self.session.pattern, self.session.channel)
     }
 
-    /// The chord the piano roll's selection sounds together, while the roll is open on its notes.
+    /// The chord the piano roll's selection sounds together, while the roll is open on its notes
+    /// and they are still the ones it selected (an undo or a command from elsewhere has not
+    /// changed them since: the roll lets the selection go then, as it is next drawn).
     pub(crate) fn selection_chord(&self) -> Option<String> {
-        let (channel, pattern) = (self.session.channel, self.session.pattern);
+        let (channel, pattern, project) = (self.session.channel, self.session.pattern, &self.session.project);
         if !self.session.view.piano_roll || self.piano.selected_in != (channel, pattern) {
             return None;
         }
-        let id = self.session.project.channels.get(channel)?.id;
-        let notes = self.session.project.patterns.get(pattern)?.notes.get(&id)?;
-        chord_sounding(notes, &self.piano.selected)
+        let id = project.channels.get(channel)?.id;
+        let notes = channel_notes(project, pattern, id)?;
+        let holds = self.piano.held.holds(project, |then, now| channel_notes(then, pattern, id) == channel_notes(now, pattern, id));
+        if holds { chord_sounding(notes, &self.piano.selected) } else { None }
     }
 
     /// Lets go of what the grid's last key said once the project, the pattern or the channel has
@@ -746,6 +749,11 @@ impl LoopcraftApp {
     }
 }
 
+/// The notes of channel id `channel` in `pattern`, which the roll's selection points into.
+fn channel_notes(project: &Project, pattern: usize, channel: u32) -> Option<&Vec<Note>> {
+    project.patterns.get(pattern)?.notes.get(&channel)
+}
+
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let project = app.session.project.clone();
     let (channel, pattern) = (app.session.channel, app.session.pattern);
@@ -764,9 +772,6 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let notes: &Vec<Note> = pat.and_then(|pat| pat.notes.get(&ch.id)).unwrap_or(&no_notes);
     // The selection names notes by their place: it holds while the notes are as the roll left
     // them, and goes when something else (an undo, a command from elsewhere) has changed them.
-    fn channel_notes(project: &Project, pattern: usize, channel: u32) -> Option<&Vec<Note>> {
-        project.patterns.get(pattern)?.notes.get(&channel)
-    }
     if app.piano.held.stale(&project, |then, now| channel_notes(then, pattern, ch.id) == channel_notes(now, pattern, ch.id)) {
         app.piano.selected.clear();
     }
@@ -1947,6 +1952,33 @@ mod tests {
         }
         h.event(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         h.run_steps(3);
+    }
+
+    #[test]
+    fn a_chord_boxed_with_the_pointer_is_named_while_the_pointer_stays_on_the_grid() {
+        let mut h = harness();
+        // C, E and G together, and the same three one after another a bar later.
+        for (start, key) in [(0, 60), (0, 64), (0, 67), (192, 60), (216, 64), (240, 67)] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": 24}));
+        }
+        h.state_mut().session.view.piano.tool = Tool::Select;
+        h.run_steps(2);
+        drag(&mut h, cell(&h, 2.0, 68), cell(&h, 22.0, 59));
+        assert_eq!(h.state().piano.selected, [0, 1, 2]);
+        let (said, hover) = (h.state().hint_text().0, h.state().hint_shown.clone());
+        assert!(!hover.is_empty() && said == format!("C major · {hover}"), "{said}");
+
+        // Turned into C minor from elsewhere: the selection no longer names those notes, so no
+        // chord, not even before the roll is next drawn and lets it go.
+        h.state_mut().exec("note.transpose", json!({"indexes": [1], "semitones": -1}));
+        assert!(!h.state().hint_text().0.contains("minor"));
+        h.run_steps(2);
+        assert!(h.state().piano.selected.is_empty() && !h.state().hint_text().0.contains("minor"));
+
+        // One after another, the three name no chord.
+        drag(&mut h, cell(&h, 194.0, 68), cell(&h, 262.0, 59));
+        assert_eq!(h.state().piano.selected, [3, 4, 5]);
+        assert!(!h.state().hint_text().0.contains("major"), "{}", h.state().hint_text().0);
     }
 
     #[test]
