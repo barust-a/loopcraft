@@ -116,6 +116,7 @@ controller. From then on that controller moves the parameter. The hint bar says 
   controller; move one for each, in the same order.
 - **Options ▸ Controller pickup**: a linked knob or fader leaves its parameter where it stands until
   you move the control to the parameter's value (or across it); from then on the parameter follows.
+  This holds for a link just learned too: the move that links it does not move the parameter.
   Change the parameter another way and the controller picks it up again the same way. While off, the
   first move takes effect at once. The setting is remembered between runs.
 - The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they

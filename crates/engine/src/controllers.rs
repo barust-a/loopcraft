@@ -150,10 +150,10 @@ pub struct Controllers {
     pub linking: Option<(usize, usize)>,
     /// The tempo last heard from an external clock, once one has been followed.
     pub clock_in: Option<f32>,
-    /// Per controller (MIDI channel, controller number): the value it last sent, and the level
-    /// (0–1) its move left its parameter at, `None` while it has not taken the parameter over.
+    /// Per controller (MIDI channel, controller number): the value it last sent, and the parameter
+    /// its last move took over with the level (0–1) it left it at, `None` while it waits to pick one up.
     #[serde(skip)]
-    heard: HashMap<(u8, u8), (f32, Option<f32>)>,
+    heard: HashMap<(u8, u8), (f32, Option<(Target, f32)>)>,
 }
 
 impl Controllers {
@@ -382,10 +382,6 @@ fn learn(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn connect(s: &mut Session, link: ControllerLink) -> Result<usize> {
-    // Where the controller left its old parameter says nothing about the new one.
-    if let Some(heard) = s.controllers.heard.get_mut(&(link.channel, link.cc)) {
-        heard.1 = None;
-    }
     relink(&mut s.edit().controllers, link)
 }
 
@@ -419,22 +415,24 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.controllers.switches.midi_remote {
         return Ok(json!({"ignored": true}));
     }
-    // The move that learns a link takes its parameter over at once.
-    let learned = s.controllers.learn(&s.project, (channel, cc));
-    let fresh = learned.is_some();
-    if let Some(link) = learned {
+    if let Some(link) = s.controllers.learn(&s.project, (channel, cc)) {
         connect(s, link)?;
     }
     let Some(target) = s.project.controllers.iter().find(|l| (l.channel, l.cc) == (channel, cc)).map(|l| l.target.clone()) else {
         return Ok(json!({"linked": false}));
     };
-    let (before, left) = s.controllers.heard.get(&(channel, cc)).map_or((None, None), |&(before, left)| (Some(before), left));
-    if s.controllers.switches.midi_pickup && !fresh && !picks_up(s.project.automation_level(&target), before, left, value) {
+    // Where it left another parameter (before a relink, an undo or a redo) says nothing of this one.
+    let (before, left) = s
+        .controllers
+        .heard
+        .get(&(channel, cc))
+        .map_or((None, None), |(before, left)| (Some(*before), left.as_ref().filter(|(owned, _)| *owned == target).map(|(_, level)| *level)));
+    if s.controllers.switches.midi_pickup && !picks_up(s.project.automation_level(&target), before, left, value) {
         s.controllers.heard.insert((channel, cc), (value, None));
         return Ok(json!({"linked": true, "target": target, "pickup": true}));
     }
     s.edit().apply_automation(&target, value);
-    let left = s.project.automation_level(&target);
+    let left = s.project.automation_level(&target).map(|level| (target.clone(), level));
     s.controllers.heard.insert((channel, cc), (value, left));
     // Not an undo step (see the module notes), but still a change worth saving.
     s.dirty = true;
@@ -443,11 +441,11 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether a controller that sends `value` takes over a parameter standing at `level` (0–1): it
 /// already has (the parameter is where its last move `left` it), it is within a step of a 7-bit
-/// controller of it, or it has crossed it since it last sent `before`. A parameter the project
-/// keeps no level for is taken at once.
+/// controller of it, or it has crossed from one side of it to the other since it last sent
+/// `before`. A parameter the project keeps no level for is taken at once.
 fn picks_up(level: Option<f32>, before: Option<f32>, left: Option<f32>, value: f32) -> bool {
     let Some(level) = level else { return true };
-    left == Some(level) || (value - level).abs() <= 1.0 / 127.0 || before.is_some_and(|before| (before - level) * (value - level) <= 0.0)
+    left == Some(level) || (value - level).abs() <= 1.0 / 127.0 || before.is_some_and(|before| (before - level) * (value - level) < 0.0)
 }
 
 #[cfg(test)]
@@ -641,6 +639,26 @@ mod tests {
         run(&mut s, "controller.link", json!({"target": {"type": "channel-volume", "channel": 1}, "cc": 7}));
         cc(&mut s, 0.3);
         assert_eq!(s.project.channels[0].volume, 0.9);
+
+        // Undo bringing back an older link: what the controller took over was the other parameter.
+        let (a, b) = (Target::InsertVolume { insert: 2 }, Target::InsertVolume { insert: 3 });
+        let at = |s: &Session, target: &Target| s.project.automation_level(target).unwrap();
+        s.edit().apply_automation(&a, 0.75);
+        s.edit().apply_automation(&b, 0.75);
+        run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 2}, "cc": 8}));
+        run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 3}, "cc": 8}));
+        run(&mut s, "controller.input", json!({"cc": 8, "value": 0.75}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.controllers.iter().find(|l| l.cc == 8).map(|l| &l.target), Some(&a));
+        run(&mut s, "controller.input", json!({"cc": 8, "value": 0.1}));
+        assert_eq!(at(&s, &a), 0.75, "held until the controller reaches it");
+
+        // The move that learns a link is the first the pickup hears: the parameter holds until it is crossed.
+        run(&mut s, "controller.learn", json!({"target": {"type": "insert-volume", "insert": 3}}));
+        assert_eq!(run(&mut s, "controller.input", json!({"cc": 9, "value": 0.1}))["pickup"], json!(true));
+        assert_eq!((s.project.controllers.iter().find(|l| l.cc == 9).map(|l| &l.target), at(&s, &b)), (Some(&b), 0.75));
+        run(&mut s, "controller.input", json!({"cc": 9, "value": 0.8}));
+        assert_eq!(at(&s, &b), 0.8);
 
         // With pickup off the first move takes effect at once.
         run(&mut s, "options.midiPickup", json!({}));
