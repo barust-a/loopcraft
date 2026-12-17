@@ -27,7 +27,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         return;
     }
     let at = workspace.min + vec2(120.0, 90.0);
-    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::new("surface"), "Control creator", at, workspace, frame, body);
+    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::unique("surface"), "Control creator", at, workspace, frame, body);
 }
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
@@ -85,7 +85,7 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
             // While it is dragged the knob goes from where the drag has taken it, not from where its
             // parameter landed: a parameter of choices rounds every move, and a drag made of moves
             // smaller than half a choice would otherwise never get to the next one.
-            let (held, widget) = (egui::Id::new(&id).with("held"), egui::Id::new(&id));
+            let (held, widget) = (egui::Id::unique(&id).with("held"), egui::Id::unique(&id));
             let dragged = ui.ctx().is_being_dragged(widget);
             if !dragged {
                 ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(held));
@@ -131,6 +131,14 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
     p.with_clip_rect(target).text(target.center(), Align2::CENTER_CENTER, moves, font(10.0), color);
 
     if let Some(resp) = resp {
+        if matches!(control.kind, ControlKind::Knob | ControlKind::Slider) {
+            widgets::access(app, ui, resp.id, |node| {
+                if let Some(intervals) = steps(&app.session, control) {
+                    // Slider values are percentages. One increment moves to the next choice.
+                    node.set_numeric_value_step(100.0 / intervals as f64);
+                }
+            });
+        }
         menu(app, &resp, n, control);
     }
 }
@@ -310,7 +318,7 @@ mod tests {
         h.run_steps(3);
         let press = |h: &mut Harness<'_>, id: &str, key: egui::Key, times: usize| {
             // The control takes the keyboard, as Tab brings it there.
-            h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(id)));
             h.run_steps(2);
             for _ in 0..times {
                 h.key_press(key);
@@ -335,6 +343,41 @@ mod tests {
         assert!(volume(&h) > first && first > was, "{was} {first} {}", volume(&h));
         h.state_mut().exec("edit.undo", json!({}));
         assert_eq!(volume(&h), first, "undo goes back to the first press");
+    }
+
+    #[test]
+    fn assistive_technology_is_told_a_choice_is_the_step_and_takes_it() {
+        use egui::accesskit::{Action, ActionRequest};
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("tools.controlCreator", json!({}));
+        rig.run("mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
+        let kind = json!({"type": "channel-param", "channel": 1, "param": drum::KIND});
+        rig.run("surface.add", json!({"name": "Choice knob", "target": kind}));
+        rig.run("surface.add", json!({"kind": "slider", "name": "Switch slider", "target": {"type": "effect-enabled", "insert": 1, "slot": 0}}));
+        rig.run("surface.add", json!({"name": "Smooth knob", "target": {"type": "channel-volume", "channel": 3}}));
+        rig.frames(4);
+        let choices = steps(&rig.app().session, &rig.app().session.project.surface[0]).unwrap_or_default();
+        assert!(choices > 1, "the drum's kind is a choice of {choices}");
+        let step = |rig: &crate::rig::Rig, name: &str| rig.h.get_by_role_and_label(Role::Slider, name).accesskit_node().numeric_value_step();
+
+        // A choice of the parameter is the step, an effect's switch the whole travel; a smooth one keeps the small step.
+        assert_eq!(step(&rig, "Choice knob"), Some(100.0 / choices as f64));
+        assert_eq!(step(&rig, "Switch slider"), Some(100.0));
+        assert!(step(&rig, "Smooth knob").is_some_and(|small| small < 100.0 / choices as f64));
+
+        // And the step it is told is the one it makes.
+        let act = |rig: &mut crate::rig::Rig, name: &str, action: Action| {
+            let (target_node, target_tree) = rig.h.get_by_role_and_label(Role::Slider, name).accesskit_node().locate();
+            rig.h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_node, target_tree, data: None }));
+            rig.frames(3);
+        };
+        act(&mut rig, "Choice knob", Action::Increment);
+        assert_eq!(rig.app().session.project.channels[0].plugin.get(drum::KIND), 1.0);
+        assert!(rig.app().session.project.mixer[1].effects[0].enabled);
+        act(&mut rig, "Switch slider", Action::Decrement);
+        assert!(!rig.app().session.project.mixer[1].effects[0].enabled);
     }
 
     #[test]
