@@ -478,10 +478,15 @@ impl Session {
         if self.rack_held.stale(&self.project, |then, now| ids(then) == ids(now)) {
             let now = ids(&self.project);
             self.view.rack.selected.retain(|id| now.contains(id));
+            self.live.retain_channels(&now);
+            let ghosts = &mut self.view.piano.hidden_ghosts;
+            ghosts.values_mut().for_each(|hidden| hidden.retain(|id| now.contains(id)));
+            ghosts.retain(|_, hidden| !hidden.is_empty());
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
-        let lead_in = self.lead_in();
+        let (lead_in, recording) = (self.lead_in(), self.live.armed);
+        let start = if self.record.remember_start { self.live.start } else { 0.0 };
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -496,7 +501,13 @@ impl Session {
                 let staged = staged.take_if(|staged| r.current(staged))?;
                 r.metronome = metronome;
                 r.set_monitor(monitor);
-                r.lead_in = lead_in;
+                if recording != r.recording {
+                    r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
+                }
+                if recording != r.recording || mode != r.mode {
+                    r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
+                }
+                (r.lead_in, r.recording, r.start) = (lead_in, recording, start);
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);
@@ -634,9 +645,11 @@ impl Session {
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
+        pianoroll::follow_history(&mut self.view.piano.hidden_ghosts, &self.project.patterns, &p.patterns);
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         true
     }
 
@@ -647,8 +660,10 @@ impl Session {
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
+        self.live.start = 0.0;
         self.with_renderer(|r| {
             r.perform(false, 0.0);
+            r.start = 0.0;
             r.stop();
         });
         self.cancel_placing_jobs();
@@ -665,7 +680,9 @@ impl Session {
         self.view.rack = steps::State::default();
         // Hidden ghosts name the old project's patterns and channels.
         self.view.piano.hidden_ghosts.clear();
+        self.live.retain_channels(&[]);
         midiio::forget_places(self);
+        self.live.follow_patterns(&|_| None);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();

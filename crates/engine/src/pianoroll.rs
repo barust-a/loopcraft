@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loopcraft_project::{Note, PPQ, STEP, Tick};
+use loopcraft_project::{Note, PPQ, Pattern, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1060,6 +1060,34 @@ fn ghost(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"pattern": pattern, "channel": channel, "shown": shown}))
 }
 
+/// After a step of history from the patterns `was` to `now`: each pattern's hidden ghosts go to
+/// where that pattern is now. Patterns have no identity of their own, so one is found by its
+/// contents: unchanged in its place first, then moved whole, then edited in its place.
+pub(crate) fn follow_history(hidden: &mut BTreeMap<usize, BTreeSet<u32>>, was: &[Pattern], now: &[Pattern]) {
+    if hidden.is_empty() {
+        return;
+    }
+    let (mut place, mut taken) = (vec![None; was.len()], vec![false; now.len()]);
+    for pass in 0..3 {
+        for (i, pattern) in was.iter().enumerate() {
+            if place.get(i) != Some(&None) {
+                continue;
+            }
+            let free = |j: &usize| taken.get(*j) == Some(&false);
+            let found = match pass {
+                0 => Some(i).filter(|j| now.get(*j) == Some(pattern)),
+                1 => (0..now.len()).find(|j| now.get(*j) == Some(pattern) && free(j)),
+                _ => Some(i),
+            }
+            .filter(free);
+            if let Some(j) = found {
+                (place[i], taken[j]) = (Some(j), true);
+            }
+        }
+    }
+    *hidden = std::mem::take(hidden).into_iter().filter_map(|(at, ids)| Some((place.get(at).copied().flatten()?, ids))).collect();
+}
+
 impl State {
     /// Whether the channel with this id shows among the ghosts of the pattern at `pattern`.
     pub fn ghost_shown(&self, pattern: usize, id: u32) -> bool {
@@ -1754,6 +1782,39 @@ mod tests {
             assert!(s.execute("piano.ghost", &bad).is_err(), "{bad}");
         }
         assert!(s.view.piano.hidden_ghosts.is_empty());
+    }
+
+    #[test]
+    fn hidden_ghosts_stay_on_their_pattern_through_undo_and_redo() {
+        let mut s = Session::default();
+        let pad = s.project.channels[2].id;
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "piano.ghost", json!({"pattern": 0, "channel": 2, "shown": false}));
+        let hidden_in = |s: &Session| (0..2).filter(|at| !s.view.piano.ghost_shown(*at, pad)).collect::<Vec<_>>();
+        // The first pattern goes below the second, back and down again: the pad stays hidden in it alone.
+        run(&mut s, "pattern.moveDown", json!({"pattern": 0}));
+        assert_eq!(hidden_in(&s), [1]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(hidden_in(&s), [0], "undone, it is back in its place");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(hidden_in(&s), [1]);
+        // A pattern edited in its place keeps them through undo.
+        run(&mut s, "note.add", json!({"pattern": 1, "channel": 0, "start": 0, "key": 60}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(hidden_in(&s), [1]);
+    }
+
+    #[test]
+    fn a_new_channel_does_not_inherit_a_deleted_ones_hidden_ghost() {
+        let mut s = Session::default();
+        let added = run(&mut s, "channel.add", json!({"kind": "pluck"}))["channel"].as_u64().unwrap() as usize;
+        let id = s.project.channels[added].id;
+        run(&mut s, "piano.ghost", json!({"channel": added, "shown": false}));
+        run(&mut s, "channel.remove", json!({"channel": added}));
+        assert!(s.view.piano.hidden_ghosts.is_empty());
+        let again = run(&mut s, "channel.add", json!({"kind": "pluck"}))["channel"].as_u64().unwrap() as usize;
+        assert_eq!(s.project.channels[again].id, id, "its id is handed out again");
+        assert!(s.view.piano.ghost_shown(s.pattern, id));
     }
 
     #[test]

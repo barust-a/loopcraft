@@ -1452,6 +1452,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
 pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
     let hidden = std::mem::take(&mut s.view.piano.hidden_ghosts);
     s.view.piano.hidden_ghosts = hidden.into_iter().filter_map(|(was, ids)| Some((now(was)?, ids))).collect();
+    s.live.follow_patterns(&now);
     let Some(dialog) = &mut s.view.midi_import else { return };
     let Some(was) = dialog.options.pattern else { return };
     match now(was) {
