@@ -1294,7 +1294,7 @@ impl LoopcraftApp {
             params["clips"] = json!(self.playlist.selected);
         }
         // These go by the snap setting, which is kept here.
-        if matches!(id, "record.rest" | "tools.dumpScoreLog") {
+        if matches!(id, "record.rest" | "record.back" | "tools.dumpScoreLog") {
             params["grid"] = json!(self.snap_grid(STEP, self.session.project.bar_ticks()));
         }
         let result = self.exec(id, params);
@@ -2409,7 +2409,7 @@ impl LoopcraftApp {
         if row.group(&p, "modes") {
             for (id, glyph, label) in [
                 ("options.typingKeyboard", Icon::Keyboard, "Typing keyboard to piano"),
-                ("options.stepEdit", Icon::StepEdit, "Step edit: notes played while recording is armed go in at the cursor, which steps on"),
+                ("options.stepEdit", Icon::StepEdit, "Step edit: notes played while the song is stopped go in at the cursor, which steps on"),
             ] {
                 let lit = on(self, id);
                 if widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id)).clicked() {
@@ -3438,11 +3438,6 @@ mod tests {
         let (mut app, _) = app("step-edit");
         app.exec("options.stepEdit", json!({}));
         app.session.view.snap = Snap::Beat;
-        app.play(60, true, None);
-        app.play(60, false, None);
-        assert!(notes(&app).is_empty(), "only with Record armed");
-
-        app.exec("transport.record", json!({}));
         advance(&mut app, 0);
         for (key, on) in [(60, true), (64, true), (60, false), (64, false), (67, true), (67, false)] {
             app.play(key, on, Some(0.5));
@@ -3454,6 +3449,9 @@ mod tests {
         app.play(72, true, None);
         app.play(72, false, None);
         assert_eq!(notes(&app).last(), Some(&(3 * BEAT, 72, BEAT)));
+        // The step-back key goes by the same grid.
+        app.invoke("record.back");
+        assert_eq!(app.session.live.step, 3 * BEAT);
     }
 
     #[test]
