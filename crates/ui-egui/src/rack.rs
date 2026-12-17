@@ -596,6 +596,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     action = Some((command, params));
                 }
             }
+            ui.separator();
+            // What the arpeggiator plays of the channel's chords in this pattern, as notes to edit.
+            if widgets::menu_item(app, ui, &menu, "writeArpeggio", "Write arpeggio to piano roll", ch.settings.arp() != 0) {
+                action = Some(("pianoRoll.writeArpeggio", json!({"channel": i})));
+            }
             // A kit comes apart into a sampler channel a pad.
             if ch.plugin.kind == PluginKind::DrumPads && widgets::menu_item(app, ui, &menu, "splitKitIntoChannels", "Split kit into channels", true) {
                 action = Some(("pads.toChannels", json!({"channel": i})));
@@ -1094,5 +1099,26 @@ mod tests {
         let project = &rig.app().session.project;
         let kit = &project.channels[last - 1].plugin;
         assert!(project.channels.len() == last && kit.kind == PluginKind::DrumPads && kit.samples[..2] == ["kick", "snare"], "{}", rig.app().status);
+    }
+
+    #[test]
+    fn the_row_menu_writes_a_channels_arpeggio_into_its_piano_roll() {
+        let mut session = Session::default();
+        session.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        let ch = session.channel;
+        for key in [60, 64, 67] {
+            session.execute("note.add", &json!({"start": 0, "len": 96, "key": key})).unwrap();
+        }
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let keys = |rig: &crate::rig::Rig| {
+            let p = &rig.app().session.project;
+            (p.patterns[0].notes[&p.channels[ch].id].iter().map(|n| (n.start, n.key)).collect::<Vec<_>>(), p.channels[ch].settings.arp())
+        };
+        let triad = keys(&rig);
+        rig.run("channel.settings", json!({"channel": ch, "arp": "up"}));
+        rig.pick(rig.rect(&format!("rack.{ch}.name")).center(), &format!("rack.{ch}.menu"), "writeArpeggio");
+        assert_eq!(keys(&rig), (vec![(0, 60), (24, 64), (48, 67), (72, 60)], 0), "{}", rig.app().status);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(keys(&rig), (triad.0, 1));
     }
 }

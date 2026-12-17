@@ -11,8 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loopcraft_audio::channel::{self, Played, Tone};
-use loopcraft_project::{Channel, ChannelSettings, Note, PPQ, STEP, Tick};
+use loopcraft_audio::channel::{self, Event, Played, Tone};
+use loopcraft_project::{Channel, ChannelSettings, MAX_PATTERN_BARS, Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,7 +32,9 @@ pub const COMMANDS: &[Command] = &[
         "Quantize notes",
         "",
         "",
-        addressed!(", grid? (ticks, default 24), strength? (0–1, default 1), ends? (also quantize lengths)"),
+        addressed!(
+            ", grid? (ticks, default 24), strength? (0–1, default 1), lengths? (keep-length|keep-end|snap-length|snap-end: what a note's length does as its start moves; default keep-length)"
+        ),
         quantize,
     ),
     cmd("note.legato", "Legato", "", "", addressed!(""), legato),
@@ -54,7 +56,14 @@ pub const COMMANDS: &[Command] = &[
         "channel?, pattern?: the notes the channel's arpeggiator plays become the channel's written notes in the pattern, and the arpeggiator is switched off so they play once",
         write_arpeggio,
     ),
-    cmd("note.strum", "Strum", "", "", addressed!(", amount (ticks between chord tones; negative strums downwards)"), strum),
+    cmd(
+        "note.strum",
+        "Strum",
+        "",
+        "",
+        addressed!(", amount (ticks between chord tones; negative strums downwards), alternate? (every other chord the other way)"),
+        strum,
+    ),
     cmd(
         "note.randomize",
         "Randomize notes",
@@ -359,20 +368,42 @@ fn new_indexes(from: usize, notes: &[Note]) -> Vec<usize> {
 fn quantize(s: &mut Session, p: &Value) -> Result<Value> {
     let grid = ranged(p, "grid", 1.0, MAX_GRID, Some(f64::from(STEP)))? as i64;
     let strength = ranged(p, "strength", 0.0, 1.0, Some(1.0))?;
-    let ends = flag(p, "ends").unwrap_or(false);
+    // `ends: true` is the older spelling of snap-end, still sent by recorded macros and scripts.
+    let old = if flag(p, "ends").unwrap_or(false) { Lengths::SnapEnd } else { Lengths::KeepLength };
+    let lengths = choice(p, "lengths", LENGTHS, Some(old))?;
     let snap = |v: i64| (v + grid / 2) / grid * grid;
     let pull = |v: i64, to: i64| v + ((to - v) as f64 * strength).round() as i64;
     let (notes, indexes) = picked(s, p)?;
     Ok(change(notes, &indexes, |n| {
-        let (start, stop) = (i64::from(n.start), end(n));
-        let to = snap(start);
+        let (start, stop, len) = (i64::from(n.start), end(n), i64::from(n.len));
+        let to = match lengths {
+            // A kept end needs a start before it: the last grid line before the end, when the
+            // nearest one is not.
+            Lengths::KeepEnd if snap(start) >= stop => (stop - 1) / grid * grid,
+            _ => snap(start),
+        };
         n.start = to_tick(pull(start, to));
-        if ends {
-            // A quantized note keeps at least one grid step of length.
-            n.len = to_len(pull(stop, snap(stop).max(to + grid)) - i64::from(n.start));
-        }
+        // A snapped length or end aims at least one grid step past the snapped start.
+        n.len = to_len(match lengths {
+            Lengths::KeepLength => len,
+            Lengths::KeepEnd => stop - i64::from(n.start),
+            Lengths::SnapLength => pull(len, snap(len).max(grid)),
+            Lengths::SnapEnd => pull(stop, snap(stop).max(to + grid)) - i64::from(n.start),
+        });
     }))
 }
+
+/// What quantizing does to a note's length besides moving its start.
+#[derive(Clone, Copy)]
+enum Lengths {
+    KeepLength,
+    KeepEnd,
+    SnapLength,
+    SnapEnd,
+}
+
+const LENGTHS: &[(&str, Lengths)] =
+    &[("keep-length", Lengths::KeepLength), ("keep-end", Lengths::KeepEnd), ("snap-length", Lengths::SnapLength), ("snap-end", Lengths::SnapEnd)];
 
 fn legato(s: &mut Session, p: &Value) -> Result<Value> {
     let (notes, indexes) = picked(s, p)?;
@@ -478,16 +509,86 @@ fn arpeggiate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"indexes": new_indexes(from, notes), "removed": gone.len()}))
 }
 
-/// The channel's arpeggiator played out into its score, as playback plays it: the first sounding
-/// note of each chord plays the arpeggio over the keys that start with it. The channel's other
-/// settings (transpose, length, echoes, layers…) are left to play the written notes.
+/// The sounding notes of `notes` by start, each group in stored order: on a channel with an
+/// arpeggio the first of a group plays it over the keys of the group, as playback has it.
+fn onsets(notes: &[Note]) -> BTreeMap<Tick, Vec<&Note>> {
+    let mut groups: BTreeMap<Tick, Vec<&Note>> = BTreeMap::new();
+    for n in notes.iter().filter(|n| !n.muted && !n.slide) {
+        groups.entry(n.start).or_default().push(n);
+    }
+    groups
+}
+
+/// The chord an arpeggio started by the first note of `group` runs over, lowest key first.
+fn chord_of(group: &[&Note]) -> Vec<Tone> {
+    let mut chord: Vec<Tone> =
+        group.iter().take(MAX_CHORD).map(|m| Tone { key: m.key, cutoff: m.cutoff, resonance: m.resonance, release: m.release, porta: m.porta }).collect();
+    Tone::order(&mut chord);
+    chord
+}
+
+/// `n`, written for channel `id`, as playback gives it to its channel.
+fn played(n: &Note, id: u32) -> Played {
+    Played {
+        key: n.key,
+        vel: n.vel,
+        pan: n.pan,
+        fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+        cutoff: n.cutoff,
+        resonance: n.resonance,
+        release: n.release,
+        len: f64::from(n.len.max(1)),
+        seed: n.start.wrapping_mul(131).wrapping_add(id),
+        porta: n.porta,
+    }
+}
+
+/// What `channels[ch]` (id `id`) plays of its score `notes`, layers and echoes included: each note
+/// it starts with the tick it starts on, in order of channel, tick and key.
+fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, ms: f64) -> Vec<(f64, Event)> {
+    let Some(live) = channels.get(ch) else { return Vec::new() };
+    let arp = live.settings.arp() != 0;
+    let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
+    for group in onsets(notes).values() {
+        // Without an arpeggio every note plays alone.
+        let (triggers, chord) = if arp { (group.get(..1).unwrap_or_default(), chord_of(group)) } else { (&group[..], Vec::new()) };
+        for n in triggers {
+            events.clear();
+            channel::expand(channels, ch, &played(n, id), &chord, &mut events);
+            let at = channel::start(live, n.start, swing, ms);
+            out.extend(events.iter().map(|e| (at + e.at, *e)));
+        }
+    }
+    out.sort_by(|a, b| a.1.channel.cmp(&b.1.channel).then(a.0.total_cmp(&b.0)).then(a.1.key.cmp(&b.1.key)));
+    out
+}
+
+/// Whether two lists of [`heard`] notes sound alike: the same notes on the same ticks, each as long
+/// to within what a written length (whole ticks, scaled by its channel's Length) can be.
+fn alike(channels: &[Channel], a: &[(f64, Event)], b: &[(f64, Event)]) -> bool {
+    let bare = |e: &Event| Event { at: 0.0, len: 0.0, ..*e };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((at, x), (bt, y))| {
+            let step = channels.get(x.channel).map_or(1.0, |c| f64::from(c.settings.gate()));
+            at.round() == bt.round() && (x.len - y.len).abs() <= step / 2.0 + 1e-6 && bare(x) == bare(y)
+        })
+}
+
+/// The channel's arpeggiator played out into its score in the pattern, and switched off so the
+/// written notes play once. The channel's other settings (transpose, length, echoes, layers…) are
+/// left to play the written notes; when they would not play them as they played the arpeggio
+/// (a key range, a layer, the cap on echoes, swing), nothing changes and the error says so.
 fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
-    let ch = index(p, "channel", s.channel)?;
-    let live = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?;
-    let (id, set) = (live.id, &live.settings);
+    let (ch, pattern) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let project = &s.project;
+    let live = project.channels.get(ch).ok_or_else(|| missing("channel", ch))?;
+    let score = project.patterns.get(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.get(&live.id).map_or(&[][..], Vec::as_slice);
+    let set = &live.settings;
     if set.arp() == 0 {
         return Err(bad(format!("channel {ch} has no arpeggio to write: its arpeggiator is off")));
     }
+    let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
+    let ms = f64::from(project.tempo) * f64::from(PPQ) / 60_000.0;
     // The arpeggiator alone, over the length the channel gives a note; the length is taken back off
     // what it writes, as the channel scales the written notes when they play.
     let arp = ChannelSettings {
@@ -499,75 +600,77 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         gate: set.gate,
         ..ChannelSettings::default()
     };
-    let (gate, alone) = (f64::from(arp.gate()), [Channel { settings: arp, ..Channel::default() }]);
-    let notes = notes_mut(s, p)?;
-    let sounds = |n: &&Note| !n.muted && !n.slide;
-    let (mut written, mut made, mut gone) = (Vec::with_capacity(notes.len()), Vec::new(), 0);
-    let (mut chord, mut events) = (Vec::with_capacity(MAX_CHORD), Vec::with_capacity(channel::MAX_EVENTS));
-    for n in notes.iter() {
-        if !sounds(&n) {
-            written.push(n.clone());
-            continue;
-        }
-        gone += 1;
-        let mut together = notes.iter().filter(sounds).filter(|m| m.start == n.start);
-        if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
-            continue;
-        }
-        chord.clear();
-        chord.extend(std::iter::once(n).chain(together).take(MAX_CHORD).map(|m| Tone {
-            key: m.key,
-            cutoff: m.cutoff,
-            resonance: m.resonance,
-            release: m.release,
-            porta: m.porta,
-        }));
-        Tone::order(&mut chord);
-        let played = Played {
-            key: n.key,
-            vel: n.vel,
-            pan: n.pan,
-            fine: 0.0,
-            cutoff: n.cutoff,
-            resonance: n.resonance,
-            release: n.release,
-            len: f64::from(n.len.max(1)),
-            seed: n.start.wrapping_mul(131).wrapping_add(id),
-            porta: n.porta,
-        };
+    let (gate, late, shift) = (f64::from(set.gate()), swing * f64::from(set.swing()), f64::from(set.offset()) * ms);
+    let alone = [Channel { settings: arp, ..Channel::default() }];
+    let mut written: Vec<Note> = score.iter().filter(|n| n.muted || n.slide).cloned().collect();
+    let kept = written.len();
+    let mut events = Vec::with_capacity(channel::MAX_EVENTS);
+    for group in onsets(score).values() {
+        let Some(n) = group.first() else { continue };
         events.clear();
-        channel::expand(&alone, 0, &played, &chord, &mut events);
-        if made.len().saturating_add(events.len()) > MAX_NEW {
-            return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
-        }
+        channel::expand(&alone, 0, &played(n, live.id), &chord_of(group), &mut events);
+        let trigger = channel::start(live, n.start, swing, ms);
         for e in &events {
-            made.push(written.len());
+            // The arpeggio swings with its first note, a written note on its own: one that lands on an
+            // off-beat sixteenth is written that much earlier.
+            let target = trigger + e.at;
+            let miss = |w: Tick| (channel::start(live, w, swing, ms) - target).abs();
+            let start = [target - shift, target - shift - late].map(|t| to_tick(t.round() as i64)).into_iter().min_by(|a, b| miss(*a).total_cmp(&miss(*b)));
             written.push(Note {
-                start: to_tick(i64::from(n.start) + e.at.round() as i64),
+                start: start.unwrap_or(n.start),
                 len: to_len((e.len / gate).round() as i64),
                 key: e.key,
                 cutoff: e.cutoff,
                 resonance: e.resonance,
                 release: e.release,
                 porta: e.porta,
-                ..n.clone()
+                ..(*n).clone()
             });
         }
+        if written.len() - kept > MAX_NEW {
+            return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
+        }
     }
-    *notes = written;
+    if written.len() == kept {
+        return Err(bad(format!("channel {ch} has no notes in pattern {pattern} for its arpeggiator to play")));
+    }
+    let mut off = project.channels.clone();
+    if let Some(c) = off.get_mut(ch) {
+        c.settings.arp = 0.0;
+    }
+    if !alike(&off, &heard(&project.channels, ch, live.id, score, swing, ms), &heard(&off, ch, live.id, &written, swing, ms)) {
+        return Err(bad(format!(
+            "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes or swing would play them differently"
+        )));
+    }
+    let (removed, made) = (score.len() - kept, (kept..written.len()).collect::<Vec<_>>());
+    let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
+    *notes_mut(s, p)? = written;
+    // A pattern that follows its notes keeps the loop its arpeggio had.
+    if s.project.pattern_len(pattern) != old_len {
+        let bars = old_len / bar;
+        if bars > MAX_PATTERN_BARS {
+            return Err(bad(format!("pattern {pattern} would change length: it is longer than {MAX_PATTERN_BARS} bars")));
+        }
+        if let Some(pat) = s.edit().patterns.get_mut(pattern) {
+            pat.bars = bars;
+        }
+    }
     if let Some(live) = s.edit().channels.get_mut(ch) {
         live.settings.arp = 0.0;
     }
-    Ok(json!({"indexes": made, "removed": gone}))
+    Ok(json!({"indexes": made, "removed": removed}))
 }
 
 fn strum(s: &mut Session, p: &Value) -> Result<Value> {
     let amount = ranged(p, "amount", -MAX_GRID, MAX_GRID, None)? as i64;
+    let alternate = on_or_off(p, "alternate")?.unwrap_or(false);
     let (notes, indexes) = picked(s, p)?;
     let mut changed = 0;
-    for mut group in chords(notes, &indexes).into_values() {
+    // Lone notes are no chords: they neither move nor count towards the alternation.
+    for (nth, mut group) in chords(notes, &indexes).into_values().filter(|g| g.len() > 1).enumerate() {
         group.sort_by_key(|i| notes.get(*i).map(|n| n.key));
-        if amount < 0 {
+        if (amount < 0) != (alternate && !nth.is_multiple_of(2)) {
             group.reverse();
         }
         for (step, i) in (0i64..).zip(group) {
@@ -1152,12 +1255,44 @@ mod tests {
         let mut s = session(&[(10, 20, 60), (40, 5, 62)]);
         assert_eq!(run(&mut s, "note.quantize", json!({"strength": 0.5}))["changed"], 2);
         assert_eq!(notes(&s), [(5, 20, 60), (44, 5, 62)]);
-        run(&mut s, "note.quantize", json!({"indexes": [1], "ends": true}));
+        run(&mut s, "note.quantize", json!({"indexes": [1], "lengths": "snap-end"}));
         assert_eq!(notes(&s), [(5, 20, 60), (48, 24, 62)]);
         run(&mut s, "note.quantize", json!({"grid": 96}));
         assert_eq!(notes(&s), [(0, 20, 60), (96, 24, 62)]);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(notes(&s), [(5, 20, 60), (48, 24, 62)]);
+    }
+
+    #[test]
+    fn quantize_keeps_or_snaps_a_notes_length_or_end_and_undo_restores_it() {
+        for (lengths, len) in [("keep-length", 27), ("keep-end", 37), ("snap-length", 24), ("snap-end", 48)] {
+            let mut s = session(&[(10, 27, 60)]);
+            run(&mut s, "note.quantize", json!({"lengths": lengths}));
+            assert_eq!(notes(&s), [(0, len, 60)], "{lengths}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(notes(&s), [(10, 27, 60)], "{lengths}");
+        }
+        // Half strength goes half way for the length too; a short note snaps to a whole step.
+        let mut s = session(&[(10, 27, 60), (30, 5, 62)]);
+        run(&mut s, "note.quantize", json!({"lengths": "snap-length", "strength": 0.5}));
+        assert_eq!(notes(&s), [(5, 25, 60), (27, 15, 62)]);
+        // A kept end stays put even when the nearest grid line lies past it: the start goes to
+        // the last line before the end instead.
+        let mut s = session(&[(13, 2, 60)]);
+        run(&mut s, "note.quantize", json!({"grid": 48, "lengths": "keep-end"}));
+        assert_eq!(notes(&s), [(0, 15, 60)]);
+        let mut s = session(&[(40, 2, 60)]);
+        run(&mut s, "note.quantize", json!({"lengths": "keep-end"}));
+        assert_eq!(notes(&s), [(24, 18, 60)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), [(40, 2, 60)]);
+        // The older `ends: true` still snaps the end; an explicit mode wins over it.
+        let mut s = session(&[(10, 27, 60)]);
+        run(&mut s, "note.quantize", json!({"ends": true}));
+        assert_eq!(notes(&s), [(0, 48, 60)]);
+        let mut s = session(&[(10, 27, 60)]);
+        run(&mut s, "note.quantize", json!({"ends": true, "lengths": "keep-end"}));
+        assert_eq!(notes(&s), [(0, 37, 60)]);
     }
 
     #[test]
@@ -1220,22 +1355,70 @@ mod tests {
             run(s, "file.exportMidi", json!({"path": path, "what": "pattern", "expand": true}));
             std::fs::read(&path).unwrap()
         };
-        for settings in [
-            json!({"arp": "down", "arp_range": 2, "arp_rate": "1/2 step", "arp_repeat": 2}),
-            json!({"arp": "random", "gate": 0.5, "echoes": 2, "coarse": 5}),
-            json!({"arp": "up-down", "gate": 2, "arp_gate": 0.5}),
+        // A swung chord on an off-beat sixteenth swings its whole arpeggio: the written notes start where it played.
+        let swung = [(24, 96, 60), (24, 96, 64), (24, 96, 67)];
+        for (score, settings, swing) in [
+            (&written[..], json!({"arp": "down", "arp_range": 2, "arp_rate": "1/2 step", "arp_repeat": 2}), 0.0),
+            (&written[..], json!({"arp": "random", "gate": 0.5, "echoes": 2, "coarse": 5}), 0.0),
+            (&written[..], json!({"arp": "up-down", "gate": 2, "arp_gate": 0.5}), 0.0),
+            (&swung[..], json!({"arp": "up", "arp_rate": "1/2 step"}), 1.0),
         ] {
-            let mut s = Session::default();
-            run(&mut s, "channel.add", json!({"kind": "pluck"}));
-            for (start, len, key) in written {
-                run(&mut s, "note.add", json!({"start": start, "len": len, "key": key}));
-            }
-            run(&mut s, "channel.settings", settings.clone());
+            let mut s = pitched(score, settings.clone());
+            s.edit().swing = swing;
             let before = heard(&mut s);
             run(&mut s, "pianoRoll.writeArpeggio", json!({}));
             assert_eq!(heard(&mut s), before, "{settings}");
+            if swing > 0.0 {
+                assert_eq!(notes(&s)[..3], [(32, 10, 60), (44, 10, 64), (56, 10, 67)], "written where they played");
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // A two-bar chord whose arpeggio rings for one bar: the pattern still loops over both.
+        let long = [(0, 768, 60), (0, 768, 64), (0, 768, 67)];
+        let mut s = pitched(&long, json!({"arp": "up", "gate": 0.5, "arp_gate": 0.5}));
+        assert_eq!(s.project.pattern_len(s.pattern), 768);
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        assert_eq!((notes(&s).len(), s.project.pattern_len(s.pattern), s.project.patterns[s.pattern].bars), (16, 768, 2));
+        run(&mut s, "edit.undo", json!({}));
+        let p = &s.project;
+        assert_eq!((notes(&s), p.patterns[s.pattern].bars, p.channels[s.channel].settings.arp()), (long.to_vec(), 0, 1));
+    }
+
+    /// A session whose selected channel is a pluck that holds `notes` as (start, len, key), with these channel settings.
+    fn pitched(notes: &[(u32, u32, u8)], settings: Value) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        for (start, len, key) in notes {
+            run(&mut s, "note.add", json!({"start": start, "len": len, "key": key}));
+        }
+        run(&mut s, "channel.settings", settings);
+        s
+    }
+
+    #[test]
+    fn write_arpeggio_changes_nothing_it_cannot_write_as_it_plays() {
+        let triad = [(0, 96, 60), (0, 96, 64), (0, 96, 67)];
+        let refused = |s: &mut Session, why: &str| {
+            let (before, steps) = (s.project.clone(), s.undo.len());
+            assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))), "{why}");
+            assert!(*s.project == *before && s.undo.len() == steps, "{why}: nothing changes");
+        };
+        refused(&mut pitched(&triad, json!({"arp": "up", "key_high": 64})), "the arpeggio plays the top key a written note could not");
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        let arp = s.channel;
+        run(&mut s, "channel.layer", json!({"channel": arp, "children": [0]}));
+        refused(&mut s, "a layer is given the held chord, not each step");
+        refused(&mut pitched(&[(0, 192, 60), (0, 192, 64), (0, 192, 67)], json!({"arp": "up", "echoes": 16})), "one note makes so many echoes at most");
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        s.edit().swing = 1.0;
+        refused(&mut s, "a written step on an off-beat sixteenth would be swung");
+        // Nothing to write leaves the arpeggiator on for the patterns that use it.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        run(&mut s, "note.mute", json!({"muted": true}));
+        refused(&mut s, "only muted notes");
+        run(&mut s, "pattern.add", json!({}));
+        refused(&mut s, "an empty pattern");
     }
 
     #[test]
@@ -1246,6 +1429,22 @@ mod tests {
         let mut s = session(&[(0, 96, 67), (0, 96, 60)]);
         run(&mut s, "note.strum", json!({"amount": -10}));
         assert_eq!(notes(&s), [(0, 96, 67), (10, 86, 60)]);
+    }
+
+    #[test]
+    fn strum_alternates_chords_past_lone_notes_and_undoes() {
+        let source = [(0, 96, 60), (0, 96, 64), (0, 96, 67), (96, 48, 72), (192, 96, 60), (192, 96, 64), (192, 96, 67), (384, 96, 62), (384, 96, 65)];
+        let mut s = session(&source);
+        assert_eq!(run(&mut s, "note.strum", json!({"amount": 6, "alternate": true}))["changed"], 5);
+        // Up, the lone note stays, down, then up again.
+        let strummed = [(0, 96, 60), (6, 90, 64), (12, 84, 67), (96, 48, 72), (204, 84, 60), (198, 90, 64), (192, 96, 67), (384, 96, 62), (390, 90, 65)];
+        assert_eq!(notes(&s), strummed);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), source, "the attacks are together again");
+        // A negative amount starts downwards.
+        run(&mut s, "note.strum", json!({"amount": -6, "alternate": true}));
+        assert_eq!(notes(&s)[..3], [(12, 84, 60), (6, 90, 64), (0, 96, 67)]);
+        assert_eq!(notes(&s)[4..7], [(192, 96, 60), (198, 90, 64), (204, 84, 67)]);
     }
 
     #[test]
@@ -1509,6 +1708,8 @@ mod tests {
             ("note.quantize", json!({"grid": 0})),
             ("note.quantize", json!({"grid": "wide"})),
             ("note.quantize", json!({"strength": 1.5})),
+            ("note.quantize", json!({"lengths": "ends"})),
+            ("note.quantize", json!({"lengths": true})),
             ("note.quantize", json!({"indexes": [2]})),
             ("note.quantize", json!({"indexes": 0})),
             ("note.quantize", json!({"channel": 99})),
@@ -1521,6 +1722,7 @@ mod tests {
             ("note.arpeggiate", json!({"grid": 1e9})),
             ("note.strum", json!({})),
             ("note.strum", json!({"amount": 1e9})),
+            ("note.strum", json!({"amount": 6, "alternate": "yes"})),
             ("note.randomize", json!({"velocity": -1})),
             ("note.randomize", json!({"seed": 1.5})),
             ("note.flip", json!({})),

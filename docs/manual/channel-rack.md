@@ -96,6 +96,7 @@ Right-click a channel's name.
 | Move up, Move down, Clone, Delete | Act on the channel, or on the selection |
 | Sort by name, Sort by mixer track | Reorders the whole rack: alphabetically (channels of the same name by mixer track), or by mixer track (channels on the same track keep their order). Only the rows move; each channel keeps its sound, notes and mixer track. One undo puts the old order back |
 | Save state…, Load state… | Writes the channel's sound to a `.loopchan` file, or takes one over: the instrument, the [channel settings](#channel-settings), level, pan, pitch, name and colour. The channel keeps its notes, its mixer track, its group and its layer |
+| Write arpeggio to piano roll | With **Arp** on, turns the arpeggio into notes you can edit (see [Channel settings](#channel-settings)) |
 
 ## Selecting several channels
 
@@ -137,11 +138,14 @@ Drag a knob to change it; click a box for its next choice, right-click for the p
 | Key low, Key high | The keys the channel answers to |
 | Fixed vel | Plays every note at this velocity. 0 is off |
 
-To edit an arpeggio note by note, `pianoRoll.writeArpeggio` writes what the arpeggiator plays of
-the selected channel's chords in the current pattern into its piano roll, and switches **Arp** off so the
-notes play once. The other settings (Length, Transpose, Echoes, layers) still apply to the written
-notes. With project swing, written notes on the off-beat sixteenths are swung, as written notes
-always are. One undo brings back the chords and the arpeggiator.
+To edit an arpeggio note by note, choose **Write arpeggio to piano roll** in the row menu
+(`pianoRoll.writeArpeggio`). It writes what the arpeggiator plays of the channel's chords in the
+current pattern into its piano roll and switches **Arp** off so the notes play once. The other
+settings (Length, Transpose, Echoes) still apply to the written notes, and a pattern that follows
+its notes keeps its length. When the written notes could not play as the arpeggio did (a key
+range that leaves out part of the chord, a layer, more echoes than one note makes, or swing that
+would move an off-beat step), nothing changes and the message says why. One undo brings back the
+chords and the arpeggiator.
 
 ## Layers
 
