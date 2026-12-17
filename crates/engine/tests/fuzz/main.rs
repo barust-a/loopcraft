@@ -490,8 +490,23 @@ fn sound_render(s: &Session, rng: &mut Rng) -> Result<(), String> {
     rendered(&s.project, &s.bank(), rng)
 }
 
-/// How long a render of a few seconds of audio may take, at its fastest of two tries.
+/// How long a render of a few seconds of audio may take, at its fastest of two tries, counted as the
+/// render thread's CPU time (see [`render_cpu_time`]). The wall clock also counts the time the other
+/// tests of a loaded, instrumented run keep the render off the CPU, so it measures the runner.
 const RENDER_BUDGET: Duration = Duration::from_secs(10);
+
+/// The CPU time the calling thread has used, on Linux (`CLOCK_THREAD_CPUTIME_ID`). `None` where the
+/// platform has no such clock: the render is then timed by the wall clock.
+#[cfg(target_os = "linux")]
+fn render_cpu_time() -> Option<Duration> {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Some(Duration::new(u64::try_from(time.tv_sec).ok()?, u32::try_from(time.tv_nsec).ok()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn render_cpu_time() -> Option<Duration> {
+    None
+}
 
 /// As [`sound_render`], for any project: one that was never loaded or repaired must render as safely.
 pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -> Result<(), String> {
@@ -502,8 +517,13 @@ pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -
     let (mode, span) = if short && rng.chance(50) { (PlayMode::Pattern(pattern), None) } else { (PlayMode::Song, Some((start, start.saturating_add(48)))) };
     let render = || {
         let began = Instant::now();
+        let cpu = render_cpu_time();
         let (audio, _) = render_span(project.clone(), bank.clone(), 8000, mode, span, 0.05);
-        (audio, began.elapsed())
+        let took = match (cpu, render_cpu_time()) {
+            (Some(before), Some(after)) => after.saturating_sub(before),
+            _ => began.elapsed(),
+        };
+        (audio, took)
     };
     let (first, took) = caught(render).map_err(|panic| format!("rendering {mode:?} {span:?} panicked: {panic}"))?;
     if first.frames() > 8000 * 60 {
