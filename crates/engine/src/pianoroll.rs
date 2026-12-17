@@ -1004,6 +1004,8 @@ pub struct State {
     pub root: u8,
     /// Whether the pattern's other channels show behind the grid.
     pub ghosts: bool,
+    /// The channels, by [`loopcraft_project::Channel::id`], whose notes are kept out of the ghosts.
+    pub hidden_ghosts: std::collections::BTreeSet<u32>,
     /// The notes the draw and paint tools lay down are slide notes ([`Note::slide`]).
     pub slide: bool,
     /// The notes the draw and paint tools lay down are portamento notes ([`Note::porta`]).
@@ -1026,6 +1028,7 @@ impl Default for State {
             scale: String::new(),
             root: 0,
             ghosts: true,
+            hidden_ghosts: Default::default(),
             slide: false,
             porta: false,
             snap: None,

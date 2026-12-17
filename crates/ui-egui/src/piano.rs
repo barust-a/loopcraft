@@ -880,11 +880,25 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     cell(8.0);
     let ghosts_on = set.ghosts;
-    if caption_key(app, ui, &p, "piano.ghosts", cell(54.0), "Ghosts", ghosts_on, "Ghost notes: show the pattern's other channels faintly behind the grid")
-        .clicked()
-    {
+    let hint = "Ghost notes: show the pattern's other channels faintly behind the grid. Right-click to choose which channels";
+    let resp = caption_key(app, ui, &p, "piano.ghosts", cell(54.0), "Ghosts", ghosts_on, hint);
+    if resp.clicked() {
         app.session.view.piano.ghosts = !ghosts_on;
     }
+    egui::Popup::context_menu(&resp).show(|ui| {
+        for c in project.channels.iter().filter(|c| c.id != ch.id) {
+            let shown = !set.hidden_ghosts.contains(&c.id);
+            let row = widgets::MenuRow::new(c.name.as_str()).mark(widgets::Mark::Tick(shown));
+            if widgets::menu_entry(app, ui, "piano.ghosts", &c.id.to_string(), &c.name, row, true) {
+                let hidden = &mut app.session.view.piano.hidden_ghosts;
+                if shown {
+                    hidden.insert(c.id);
+                } else {
+                    hidden.remove(&c.id);
+                }
+            }
+        }
+    });
     let r = cell(22.0);
     let hint = "Ghost lock: ghost notes cannot be grabbed. Unlocked, a click on one edits its channel";
     if widgets::strip_button(app, ui, &p, "piano.ghosts.lock", r, None, set.ghost_lock, hint).clicked() {
@@ -1072,7 +1086,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .channels
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != channel)
+                .filter(|(i, c)| *i != channel && !set.hidden_ghosts.contains(&c.id))
                 .flat_map(|(i, c)| pat.notes.get(&c.id).into_iter().flatten().map(move |n| (i, n)))
         })
         .collect();
@@ -2887,6 +2901,42 @@ mod tests {
         click(&mut h, "piano.view");
         click(&mut h, "piano.view.fit");
         assert!(h.state().piano.px_per_tick > 2.0, "the one bar fills the grid");
+    }
+
+    #[test]
+    fn a_channel_hidden_from_the_ghosts_is_neither_drawn_nor_grabbed_until_shown_again() {
+        let mut h = harness();
+        // A bass and a pad behind the lead (channel 0), the ghosts unlocked.
+        h.state_mut().exec("note.add", json!({"channel": 1, "start": 96, "key": 60, "len": 96}));
+        h.state_mut().exec("note.add", json!({"channel": 2, "start": 288, "key": 64, "len": 96}));
+        h.state_mut().session.view.piano.ghost_lock = false;
+        h.run_steps(2);
+        let pad = h.state().session.project.channels[2].id;
+        // Right-click the Ghosts key, then the channel's entry in its menu.
+        fn pick(h: &mut Harness<'_, LoopcraftApp>, item: &str) {
+            let pos = rect_of(h, "piano.ghosts").center();
+            h.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.run_steps(3);
+            click(h, item);
+        }
+        pick(&mut h, &format!("piano.ghosts.{pad}"));
+        assert!(h.state().session.view.piano.hidden_ghosts.contains(&pad));
+        // The hidden pad draws through; the bass is still there to switch to.
+        click_cell(&mut h, 300.0, 64, Modifiers::NONE);
+        assert_eq!((h.state().session.channel, notes(&h).len()), (0, 1), "a lead note drawn over the hidden pad");
+        h.state_mut().exec("edit.undo", json!({}));
+        click_cell(&mut h, 120.0, 60, Modifiers::NONE);
+        assert_eq!((h.state().session.channel, notes(&h)), (1, vec![(96, 96, 60)]), "the bass ghost edits the bass");
+        h.state_mut().exec("channel.select", json!({"channel": 0}));
+        h.run_steps(2);
+        // Shown again, the pad is back where it was.
+        pick(&mut h, &format!("piano.ghosts.{pad}"));
+        assert!(h.state().session.view.piano.hidden_ghosts.is_empty());
+        click_cell(&mut h, 300.0, 64, Modifiers::NONE);
+        assert_eq!((h.state().session.channel, notes(&h)), (2, vec![(288, 96, 64)]));
     }
 
     #[test]

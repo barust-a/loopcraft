@@ -18,7 +18,7 @@ channel's note miniature. It edits the selected channel in the selected pattern.
 | Channel box | The channel being edited. Pick another without leaving the piano roll |
 | Root and scale boxes | The scale tinted on the keys and rows. Click for the next, right-click for the one before |
 | **Snap** | Notes drawn and moved land on the tinted scale |
-| **Ghosts** and the padlock | Show the pattern's other channels faintly behind the grid. With the padlock off, a click on a ghost note switches to its channel |
+| **Ghosts** and the padlock | Show the pattern's other channels faintly behind the grid. Right-click Ghosts to tick which channels show. With the padlock off, a click on a ghost note switches to its channel |
 | **Stamp** | A chord, or a run up the scale, that the draw tool lays down |
 | **View** | Zoom to the pattern or the selection, taller or shorter keys, velocity shading, clear the time selection |
 | **Tools** | The note tools |
