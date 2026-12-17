@@ -1656,8 +1656,18 @@ impl LoopcraftApp {
         let piano = self.piano_keys(ctx);
         // Lent out while the commands run: they borrow the whole app.
         let bound = std::mem::take(&mut self.bound.1);
+        // The step keys run later, in order with the notes ([`Self::typing_keyboard`]); what is
+        // bound less specifically leaves their keys to them as it would if they ran here.
+        let mut reserved = Vec::new();
         for (shortcut, target) in &bound {
-            if self.steps_in_order(target) || !self.fires(ctx, shortcut, target, &piano) || !ctx.input_mut(|i| i.consume_shortcut(shortcut)) {
+            if !self.fires(ctx, shortcut, target, &piano) {
+                continue;
+            }
+            if self.steps_in_order(target) {
+                reserved.push(*shortcut);
+                continue;
+            }
+            if !ctx.input_mut(|i| consume_unreserved(i, shortcut, &reserved)) {
                 continue;
             }
             match target {
@@ -3317,6 +3327,20 @@ pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32) {
 /// gives it, `physical` its place on a US keyboard (none for a key sent by name, from the control
 /// channel or a test: its name is its place). `None` for a key that plays nothing, and for a
 /// keypad digit that moves the cursor with Num Lock off (it has a digit's place).
+/// `consume_shortcut`, leaving alone the key presses a `reserved` shortcut matches.
+fn consume_unreserved(i: &mut egui::InputState, shortcut: &egui::KeyboardShortcut, reserved: &[egui::KeyboardShortcut]) -> bool {
+    let matching = |r: &egui::KeyboardShortcut, key: egui::Key, modifiers: egui::Modifiers| key == r.logical_key && modifiers.matches_logically(r.modifiers);
+    if !reserved.iter().any(|r| r.logical_key == shortcut.logical_key) {
+        return i.consume_shortcut(shortcut);
+    }
+    let before = i.events.len();
+    i.events.retain(|e| {
+        !matches!(e, egui::Event::Key { key, modifiers, pressed: true, .. }
+            if matching(shortcut, *key, *modifiers) && !reserved.iter().any(|r| matching(r, *key, *modifiers)))
+    });
+    i.events.len() < before
+}
+
 fn typing_note(key: egui::Key, physical: Option<egui::Key>) -> Option<u8> {
     use egui::Key as K;
     let moves = [K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::Home, K::End, K::PageUp, K::PageDown, K::Insert, K::Delete];
@@ -3636,6 +3660,20 @@ mod tests {
         // Back, then struck: the step gone back to is filled.
         frame(&mut h, &[(K::Slash, true), (K::C, true), (K::C, false), (K::Slash, false)]);
         assert_eq!((notes(h.state()).last(), h.state().session.live.step), (Some(&(3 * grid, 64, grid)), 4 * grid));
+
+        // Rebound with a modifier, the step key still wins over the bare key's command (F8, the plugin picker).
+        h.state_mut().exec("options.shortcut", json!({"command": "record.back", "shortcut": "Shift+F8"}));
+        h.run_steps(1);
+        let shift = egui::Modifiers::SHIFT;
+        h.event(egui::Event::ModifiersChanged(shift));
+        h.event(egui::Event::Key { key: K::F8, physical_key: Some(K::F8), pressed: true, repeat: false, modifiers: shift });
+        h.event(egui::Event::Key { key: K::F8, physical_key: Some(K::F8), pressed: false, repeat: false, modifiers: shift });
+        h.run_steps(1);
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.run_steps(1);
+        let (step, picker) = (h.state().session.live.step, h.state().session.view.tools.picker);
+        h.state_mut().exec("options.shortcut", json!({"command": "record.back"}));
+        assert_eq!((step, picker), (3 * grid, None));
     }
 
     #[test]

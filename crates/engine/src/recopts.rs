@@ -68,7 +68,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("record.back", "Step edit: step back", "", "Slash", "grid? (ticks; a step when omitted)", |s, p| {
         if s.record.step_edit && s.live.held == 0 {
             s.live.step = s.live.step.saturating_sub(step_grid(p));
-            s.live.revisit = true;
+            s.live.revisit = s.project.channels.get(s.channel).map(|c| (s.pattern, c.id));
         }
         Ok(json!({"step": s.live.step}))
     }),
@@ -135,8 +135,9 @@ pub struct Live {
     /// The chord written at the step cursor: a rest while its keys are down lengthens it, and the
     /// cursor moves on by its length when they are up.
     stepped: Option<Chord>,
-    /// The cursor was stepped back to where it is: the next chord played replaces what starts there.
-    revisit: bool,
+    /// The pattern and channel id the cursor was stepped back in: the next chord played there
+    /// replaces what starts at the cursor.
+    revisit: Option<(usize, u32)>,
     pass: Option<Pass>,
     /// The pass of automation recording in progress.
     pub(crate) automation: crate::autoedit::Take,
@@ -153,6 +154,8 @@ struct Chord {
     /// Where its notes are in that channel's notes of the pattern.
     notes: Vec<usize>,
     len: Tick,
+    /// The project revision its last write left: any other edit since may have moved its notes.
+    revision: u64,
 }
 
 /// One trip of a recording take through the pattern.
@@ -307,6 +310,7 @@ impl Live {
     pub(crate) fn retain_channels(&mut self, ids: &[u32]) {
         self.sounding_channels.retain(|id, _| ids.contains(id));
         self.stepped = self.stepped.take().filter(|chord| ids.contains(&chord.channel));
+        self.revisit = self.revisit.filter(|(_, id)| ids.contains(id));
         if let Some(pass) = &mut self.pass {
             pass.channel = pass.channel.filter(|id| ids.contains(id));
             pass.played.retain(|id| ids.contains(id));
@@ -329,6 +333,7 @@ impl Live {
     pub(crate) fn follow_patterns(&mut self, now: &impl Fn(usize) -> Option<usize>) {
         // A step-edit chord whose pattern is gone (or that an undo took back) is let go.
         self.stepped = self.stepped.take().and_then(|chord| Some(Chord { pattern: now(chord.pattern)?, ..chord }));
+        self.revisit = self.revisit.and_then(|(pattern, id)| Some((now(pattern)?, id)));
         if let Some(pass) = &mut self.pass {
             pass.pattern = pass.pattern.and_then(now);
             if pass.pattern.is_none() {
@@ -340,7 +345,7 @@ impl Live {
 
     fn advance(&mut self, grid: Tick) {
         self.step = self.step.saturating_add(grid).min(MAX_TICK);
-        self.revisit = false;
+        self.revisit = None;
     }
 
     fn log(&mut self, note: Played, on: bool) {
@@ -372,7 +377,7 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(at) => s.live.step = at,
         None => drop(option(s, p, |o| &mut o.step_edit)?),
     }
-    (s.live.held, s.live.stepped, s.live.revisit) = (0, None, false);
+    (s.live.held, s.live.stepped, s.live.revisit) = (0, None, None);
     Ok(json!({"on": s.record.step_edit, "step": s.live.step}))
 }
 
@@ -382,15 +387,18 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
         let (grid, step) = (step_grid(p), s.live.step);
         match s.live.stepped.take().filter(|_| s.live.held > 0) {
             Some(chord) => {
-                let notes = s.project.patterns.get(chord.pattern).and_then(|p| p.notes.get(&chord.channel));
-                let written = |n: Option<&Note>| n.is_some_and(|n| n.start == step && n.len == chord.len);
-                if notes.is_some_and(|notes| chord.notes.iter().all(|&i| written(notes.get(i)))) {
+                if chord.revision == s.revision {
                     // Up to the last tick, never shorter than it was written.
                     let len = chord.len.saturating_add(grid).min(MAX_TICK.saturating_sub(step)).max(chord.len);
-                    if let Some(notes) = s.edit().patterns.get_mut(chord.pattern).and_then(|p| p.notes.get_mut(&chord.channel)) {
+                    let mut revision = chord.revision;
+                    if len > chord.len
+                        && let Some(notes) = s.edit().patterns.get_mut(chord.pattern).and_then(|p| p.notes.get_mut(&chord.channel))
+                    {
                         chord.notes.iter().filter_map(|&i| notes.get_mut(i)).for_each(|n| n.len = len);
+                        // This command's edit is one more revision.
+                        revision += 1;
                     }
-                    s.live.stepped = Some(Chord { len, ..chord });
+                    s.live.stepped = Some(Chord { len, revision, ..chord });
                 } else {
                     // Its notes were edited meanwhile: the chord ends as it is, and the rest follows it.
                     s.live.advance(chord.len);
@@ -434,14 +442,20 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         });
         if s.record.step_edit && !playing {
             let step = s.live.step;
-            // A later key of a chord joins it where it was written.
-            let joined = s.live.stepped.take().and_then(|chord| Some((s.project.channels.iter().position(|c| c.id == chord.channel)?, chord)));
+            // A later key of a chord joins it where it was written, while nothing else was edited.
+            let joined = s
+                .live
+                .stepped
+                .take()
+                .filter(|chord| chord.revision == s.revision)
+                .and_then(|chord| Some((s.project.channels.iter().position(|c| c.id == chord.channel)?, chord)));
             let (channel, mut chord) = match joined {
                 Some(joined) => joined,
                 None => {
                     let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
-                    let chord = Chord { pattern: s.pattern, channel: id, notes: Vec::new(), len: step_grid(p) };
-                    if std::mem::take(&mut s.live.revisit) {
+                    let chord = Chord { pattern: s.pattern, channel: id, notes: Vec::new(), len: step_grid(p), revision: 0 };
+                    // Only where the cursor was stepped back: not in another pattern or channel selected since.
+                    if s.live.revisit.take() == Some((chord.pattern, id)) {
                         notes_mut(s, &json!({"pattern": chord.pattern, "channel": channel}))?.retain(|n| n.start != step);
                     }
                     (channel, chord)
@@ -450,6 +464,8 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
             let note = json!({"pattern": chord.pattern, "channel": channel, "start": step, "key": key, "len": chord.len, "vel": p.get("vel")});
             let added = core(s, "note.add", &note)?;
             chord.notes.extend(added["index"].as_u64().map(|i| i as usize));
+            // The note added is this command's edit: one more revision when it returns.
+            chord.revision = s.revision + 1;
             s.live.stepped = Some(chord);
         }
     }
@@ -1239,34 +1255,51 @@ mod tests {
         assert_eq!(key(&mut s, 64, false), 96);
         assert_eq!(notes(&s), [(0, 62, 48), (48, 52, 24), (48, 64, 48)]);
 
-        // Held while another pattern is selected, the chord lengthens in its own pattern only.
-        key(&mut s, 67, true);
+        // Held while another pattern is selected, a rest lengthens only the notes the chord
+        // wrote, in its own pattern: not a note that was at the cursor already.
         run(&mut s, "pattern.add", json!({}));
         run(&mut s, "note.add", json!({"start": 96, "key": 40}));
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        run(&mut s, "note.add", json!({"start": 96, "key": 30}));
+        key(&mut s, 67, true);
+        run(&mut s, "pattern.select", json!({"pattern": 1}));
         step(&mut s, "record.rest");
         assert_eq!(key(&mut s, 67, false), 192);
         assert_eq!(notes(&s), [(96, 40, 24)]);
         run(&mut s, "pattern.select", json!({"pattern": 0}));
-        assert_eq!(notes(&s).last(), Some(&(96, 67, 96)));
+        assert_eq!(notes(&s)[3..], [(96, 30, 24), (96, 67, 96)]);
 
-        // A rest lengthens only the notes the chord wrote, in its pattern wherever that moved.
-        run(&mut s, "note.add", json!({"start": 192, "key": 30}));
+        // Any other edit while it is held ends the chord as it is, and the rest moves on past it:
+        // a note put where the held one was deleted from is not lengthened.
         key(&mut s, 72, true);
-        run(&mut s, "pattern.moveDown", json!({"pattern": 0}));
-        step(&mut s, "record.rest");
+        run(&mut s, "note.add", json!({"start": 192, "key": 31, "len": 48}));
+        let held = notes_of(&s, &json!({})).len() - 2;
+        run(&mut s, "note.remove", json!({"index": held}));
+        assert_eq!(step(&mut s, "record.rest"), 288);
         assert_eq!(key(&mut s, 72, false), 288);
-        assert_eq!(notes(&s)[4..], [(192, 30, 24), (192, 72, 96)]);
-        run(&mut s, "pattern.select", json!({"pattern": 0}));
-        assert_eq!(notes(&s), [(96, 40, 24)]);
-        run(&mut s, "pattern.select", json!({"pattern": 1}));
-
-        // A chord whose note was edited while held ends as it is: the rest moves on past it.
+        assert_eq!(notes(&s).last(), Some(&(192, 31, 48)));
+        // So does moving its pattern; the pattern now in its place is untouched.
         key(&mut s, 74, true);
-        let last = notes_of(&s, &json!({})).len() - 1;
-        run(&mut s, "note.set", json!({"index": last, "len": 10}));
+        run(&mut s, "pattern.moveDown", json!({"pattern": 0}));
         assert_eq!(step(&mut s, "record.rest"), 384);
         assert_eq!(key(&mut s, 74, false), 384);
-        assert_eq!(notes(&s).last(), Some(&(288, 74, 10)));
+        assert_eq!(notes(&s).last(), Some(&(288, 74, 48)));
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        assert_eq!(notes(&s), [(96, 40, 24)]);
+
+        // Stepped back in one pattern, a note played in another joins what is there; stepped
+        // back in that one, it replaces.
+        run(&mut s, "pattern.select", json!({"pattern": 1}));
+        step(&mut s, "record.back");
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        run(&mut s, "note.add", json!({"start": 336, "key": 41}));
+        key(&mut s, 76, true);
+        assert_eq!(key(&mut s, 76, false), 384);
+        assert_eq!(notes(&s), [(96, 40, 24), (336, 41, 24), (336, 76, 48)]);
+        step(&mut s, "record.back");
+        key(&mut s, 77, true);
+        assert_eq!(key(&mut s, 77, false), 384);
+        assert_eq!(notes(&s), [(96, 40, 24), (336, 77, 48)]);
 
         // At the last tick a held note keeps the length it was written with.
         let near = MAX_TICK - 10;
