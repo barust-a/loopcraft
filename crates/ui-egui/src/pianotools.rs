@@ -58,7 +58,11 @@ pub(crate) const TOOLS: &[Tool] = &[
         id: "quantize",
         label: "Quantize",
         command: "note.quantize",
-        fields: &[GRID, ("strength", "Strength", Input::Number(0.0, 1.0, 1.0, 0.05)), ("ends", "Ends too", Input::Switch)],
+        fields: &[
+            GRID,
+            ("strength", "Strength", Input::Number(0.0, 1.0, 1.0, 0.05)),
+            ("lengths", "Lengths", Input::Choice(&["keep-length", "keep-end", "snap-length", "snap-end"])),
+        ],
     },
     Tool { id: "staccato", label: "Staccato", command: "note.staccato", fields: &[("factor", "Length", Input::Number(0.0, 1.0, 0.5, 0.05))] },
     Tool {
@@ -67,7 +71,12 @@ pub(crate) const TOOLS: &[Tool] = &[
         command: "note.arpeggiate",
         fields: &[GRID, ("direction", "Pattern", Input::Choice(&["up", "down", "updown"])), ("range", "Octaves", Input::Number(1.0, 4.0, 1.0, 1.0))],
     },
-    Tool { id: "strum", label: "Strum", command: "note.strum", fields: &[("amount", "Ticks apart", Input::Number(-TIMING, TIMING, 6.0, 1.0))] },
+    Tool {
+        id: "strum",
+        label: "Strum",
+        command: "note.strum",
+        fields: &[("amount", "Ticks apart", Input::Number(-TIMING, TIMING, 6.0, 1.0)), ("alternate", "Alternate", Input::Switch)],
+    },
     Tool { id: "chop", label: "Chop", command: "note.chop", fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05))] },
     Tool {
         id: "claw",
@@ -135,6 +144,12 @@ pub(crate) const TOOLS: &[Tool] = &[
         ],
     },
     Tool { id: "transpose", label: "Transpose", command: "note.transpose", fields: &[("semitones", "Semitones", Input::Number(-48.0, 48.0, 0.0, 1.0))] },
+    Tool {
+        id: "range",
+        label: "Fit to range",
+        command: "note.range",
+        fields: &[("low", "Lowest key", Input::Number(0.0, 116.0, 60.0, 1.0)), ("high", "Highest key", Input::Number(11.0, 127.0, 71.0, 1.0))],
+    },
     Tool { id: "length", label: "Length", command: "note.setLength", fields: &[("len", "Ticks", Input::Number(1.0, TICKS, 24.0, 6.0))] },
     Tool { id: "fine", label: "Fine pitch", command: "note.fine", fields: &[("cents", "Cents", Input::Number(-100.0, 100.0, 0.0, 5.0))] },
     Tool {
@@ -159,6 +174,7 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("transpose", "Transpose (semitones)", Input::Number(-24.0, 24.0, 0.0, 1.0)),
             ("fine", "Fine pitch (cents)", Input::Number(-100.0, 100.0, 0.0, 5.0)),
             ("stretch", "Stretch (times)", Input::Number(0.25, 4.0, 1.0, 0.05)),
+            ("keep_length", "Keep length", Input::Switch),
         ],
     },
     Tool { id: "fitBars", label: "Fit to bars", command: "playlist.clipProps", fields: &[CLIP, ("bars", "Bars", Input::Number(1.0, 64.0, 1.0, 1.0))] },
@@ -444,6 +460,52 @@ mod tests {
             }
             rig.key("Escape");
         }
+    }
+
+    #[test]
+    fn the_strum_dialog_alternates_chords_past_a_lone_note_as_one_undo_step() {
+        let mut session = Session::default();
+        let source = [(0, 96, 60), (0, 96, 64), (0, 96, 67), (96, 48, 72), (192, 96, 60), (192, 96, 64), (192, 96, 67)];
+        for (start, len, key) in source {
+            session.execute("note.add", &json!({"start": start, "len": len, "key": key})).unwrap();
+        }
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        let notes = |rig: &Rig| {
+            let s = &rig.app().session;
+            s.project.patterns[0].notes[&s.project.channels[s.channel].id].iter().map(|n| (n.start, n.len, n.key)).collect::<Vec<_>>()
+        };
+        super::open(rig.h.state_mut(), "strum", &json!({}));
+        rig.frames(2);
+        rig.click("piano.dialog.alternate");
+        rig.click("piano.dialog.go");
+        // The first triad up, the lone note where it was, the second triad down.
+        assert_eq!(notes(&rig), [(0, 96, 60), (6, 90, 64), (12, 84, 67), (96, 48, 72), (204, 84, 60), (198, 90, 64), (192, 96, 67)]);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(notes(&rig), source, "one undo puts the attacks together again");
+    }
+
+    #[test]
+    fn fit_to_range_from_the_tools_menu_folds_the_selected_notes_into_the_register_as_one_undo_step() {
+        let mut session = Session::default();
+        let source = [(0, 24, 48, 0.3), (96, 36, 72, 0.6), (48, 24, 84, 0.9)];
+        for (start, len, key, vel) in source {
+            session.execute("note.add", &json!({"start": start, "len": len, "key": key, "vel": vel})).unwrap();
+        }
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        let notes = |rig: &Rig| {
+            let s = &rig.app().session;
+            s.project.patterns[0].notes[&s.project.channels[s.channel].id].iter().map(|n| (n.start, n.len, n.key, n.vel)).collect::<Vec<_>>()
+        };
+        rig.key("F7");
+        rig.h.state_mut().piano.selected = vec![0, 1];
+        rig.click("piano.tools");
+        rig.click("piano.menu.dialog.range");
+        assert!(rig.has("piano.dialog.low") && rig.has("piano.dialog.high"));
+        rig.click("piano.dialog.go");
+        // Both Cs land on C5 (the default register, C5–B5) as they were in time and velocity; the unselected C6 stays.
+        assert_eq!(notes(&rig), [(0, 24, 60, 0.3), (96, 36, 60, 0.6), (48, 24, 84, 0.9)]);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(notes(&rig), source, "one undo puts the octaves back");
     }
 
     #[test]
