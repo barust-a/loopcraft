@@ -2166,6 +2166,23 @@ impl LoopcraftApp {
         widgets::sunken(p, well, 5.0, t::INSET());
         let (text, color) = self.hint_text();
         widgets::label(p, well.shrink2(vec2(8.0, 0.0)), &text, 12.5, color);
+        // The chord is told to a screen reader as it changes, wherever the keyboard is: a status
+        // that is always there, so that what it says next is heard.
+        let chord = self.held_chord().or_else(|| self.selection_chord());
+        p.ctx().accesskit_node_builder(egui::Id::new("hint.chord"), |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_bounds(focus::bounds(well));
+            match chord {
+                Some(chord) => node.set_label(chord),
+                None => node.clear_label(),
+            }
+        });
+    }
+
+    /// The chord the keys held on the typing keyboard and MIDI inputs sound together.
+    fn held_chord(&self) -> Option<String> {
+        loopcraft_engine::pianoroll::chord_name(self.held.iter().map(|h| h.0))
     }
 
     /// What the hint bar says ([`Self::hint_bar`]), and in which colour.
@@ -2181,7 +2198,7 @@ impl LoopcraftApp {
             (self.notice.clone(), t::TEXT())
         } else if !lead.is_empty() {
             (lead.to_string(), t::ACCENT())
-        } else if let Some(chord) = loopcraft_engine::pianoroll::chord_name(self.held.iter().map(|h| h.0)) {
+        } else if let Some(chord) = self.held_chord() {
             (chord, t::ACCENT())
         } else if let Some(chord) = self.selection_chord() {
             // Ahead of the hover hint, which the grid under the pointer that selected it gives too.

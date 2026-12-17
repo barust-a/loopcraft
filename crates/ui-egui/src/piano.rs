@@ -1963,10 +1963,14 @@ mod tests {
         }
         h.state_mut().session.view.piano.tool = Tool::Select;
         h.run_steps(2);
-        drag(&mut h, cell(&h, 2.0, 68), cell(&h, 22.0, 59));
+        let (from, to) = (cell(&h, 2.0, 68), cell(&h, 22.0, 59));
+        drag(&mut h, from, to);
         assert_eq!(h.state().piano.selected, [0, 1, 2]);
         let (said, hover) = (h.state().hint_text().0, h.state().hint_shown.clone());
         assert!(!hover.is_empty() && said == format!("C major · {hover}"), "{said}");
+        // A screen reader is told it too, where the keyboard is, without the focus moving.
+        let status = h.get_by_role_and_label(egui::accesskit::Role::Status, "C major");
+        assert_eq!(status.accesskit_node().data().live(), Some(egui::accesskit::Live::Polite));
 
         // Turned into C minor from elsewhere: the selection no longer names those notes, so no
         // chord, not even before the roll is next drawn and lets it go.
@@ -1976,9 +1980,11 @@ mod tests {
         assert!(h.state().piano.selected.is_empty() && !h.state().hint_text().0.contains("minor"));
 
         // One after another, the three name no chord.
-        drag(&mut h, cell(&h, 194.0, 68), cell(&h, 262.0, 59));
+        let (from, to) = (cell(&h, 194.0, 68), cell(&h, 262.0, 59));
+        drag(&mut h, from, to);
         assert_eq!(h.state().piano.selected, [3, 4, 5]);
         assert!(!h.state().hint_text().0.contains("major"), "{}", h.state().hint_text().0);
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Status, "C major").is_none());
     }
 
     #[test]

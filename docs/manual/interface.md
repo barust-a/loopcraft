@@ -55,6 +55,7 @@ Bottom row:
   together on the typing keyboard or a MIDI keyboard and it reads, say, `C major`; select notes in
   the piano roll that sound at the same time and their chord leads the bar while the roll is open.
   The notes must overlap: the same three keys played or placed one after another name no chord.
+  A screen reader announces each new chord name without moving the keyboard focus.
 
   ![The hint bar explaining the tempo display while the pointer is on it](images/hint-bar.png)
 
