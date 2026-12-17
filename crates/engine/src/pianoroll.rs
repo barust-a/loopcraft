@@ -234,7 +234,7 @@ pub fn chord_name(keys: impl IntoIterator<Item = u8>) -> Option<String> {
         let root = classes.iter().copied().find(|root| tones.iter().all(|t| classes.contains(&((root + t) % 12))))?;
         (classes.len() == tones.len() + 1).then_some((kind, root))
     })?;
-    Some(format!("{} {kind}", NOTE_NAMES[usize::from(root)]))
+    Some(format!("{} {kind}", NOTE_NAMES.get(usize::from(root))?))
 }
 
 /// The chord ([`chord_name`]) the picked `indexes` of `notes` sound together: `None` unless every

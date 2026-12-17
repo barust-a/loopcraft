@@ -684,6 +684,8 @@ pub struct LoopcraftApp {
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
     held: Vec<(u8, usize, f64, Option<f32>)>,
+    /// The notes of `held` the typing keyboard started, which its keys alone may end.
+    typed: Vec<u8>,
     /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
     /// sounding.
     pedal: Vec<u8>,
@@ -791,6 +793,7 @@ impl LoopcraftApp {
             lead: LeadIn::None,
             pass: (false, 0.0),
             held: Vec::new(),
+            typed: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
             bent: None,
@@ -1823,9 +1826,18 @@ impl LoopcraftApp {
         });
         for (offset, pressed, modified) in events {
             let note = loopcraft_project::ROOT_KEY + offset;
-            // A key let go with a modifier down still ends the note it holds, and touches nothing else.
-            if modified && !self.held.iter().any(|h| h.0 == note) {
-                continue;
+            let typed = self.typed.contains(&note);
+            if pressed {
+                if !typed && !self.held.iter().any(|h| h.0 == note) {
+                    self.typed.push(note);
+                }
+            } else {
+                self.typed.retain(|n| *n != note);
+                // A key let go with a modifier down still ends the note it started, and touches
+                // nothing else (a MIDI key holding the same note).
+                if modified && !typed {
+                    continue;
+                }
             }
             self.play(note, pressed, None);
         }
@@ -3484,6 +3496,18 @@ mod tests {
         assert_eq!(app.held.len(), 3);
         for k in triad {
             key(&mut app, k, false, egui::Modifiers::SHIFT);
+        }
+        assert!(app.held.is_empty() && app.hint_text().2.is_none());
+
+        // The same triad held on a MIDI keyboard: Shift+Z let go there ends none of it.
+        for note in [60, 64, 67] {
+            app.play(note, true, None);
+        }
+        key(&mut app, egui::Key::Z, true, egui::Modifiers::SHIFT);
+        key(&mut app, egui::Key::Z, false, egui::Modifiers::SHIFT);
+        assert!(app.held.len() == 3 && app.hint_text().0 == "C major");
+        for note in [60, 64, 67] {
+            app.play(note, false, None);
         }
         assert!(app.held.is_empty() && app.hint_text().2.is_none());
     }
