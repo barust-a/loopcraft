@@ -137,6 +137,12 @@ Drag a knob to change it; click a box for its next choice, right-click for the p
 | Key low, Key high | The keys the channel answers to |
 | Fixed vel | Plays every note at this velocity. 0 is off |
 
+To edit an arpeggio note by note, `pianoRoll.writeArpeggio` writes what the arpeggiator plays of
+the selected channel's chords in the current pattern into its piano roll, and switches **Arp** off so the
+notes play once. The other settings (Length, Transpose, Echoes, layers) still apply to the written
+notes. With project swing, written notes on the off-beat sixteenths are swung, as written notes
+always are. One undo brings back the chords and the arpeggiator.
+
 ## Layers
 
 A channel can play other channels with every note it gets. Select the channels to be played, then

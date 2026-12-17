@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loopcraft_project::{Note, PPQ, STEP, Tick};
+use loopcraft_audio::channel::{self, Played, Tone};
+use loopcraft_project::{Channel, ChannelSettings, Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, apply_note, cmd, flag, need, notes_mut, text};
+use crate::commands::{Command, apply_note, cmd, flag, index, missing, need, notes_mut, text};
 use crate::{Error, Result, Session};
 
 macro_rules! addressed {
@@ -44,6 +45,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         addressed!(", grid? (ticks, default 24), direction? (up|down|updown), range? (octaves the run climbs through, 1–4)"),
         arpeggiate,
+    ),
+    cmd(
+        "pianoRoll.writeArpeggio",
+        "Write channel arpeggio to score",
+        "",
+        "",
+        "channel?, pattern?: the notes the channel's arpeggiator plays become the channel's written notes in the pattern, and the arpeggiator is switched off so they play once",
+        write_arpeggio,
     ),
     cmd("note.strum", "Strum", "", "", addressed!(", amount (ticks between chord tones; negative strums downwards)"), strum),
     cmd(
@@ -218,6 +227,8 @@ const MAX_TICK: i64 = loopcraft_project::MAX_TICK as i64;
 const MAX_GRID: f64 = 96.0 * 64.0;
 /// The most notes one command may create.
 pub(crate) const MAX_NEW: usize = 16_384;
+/// The most keys one arpeggio runs over, as playback takes them.
+const MAX_CHORD: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Direction {
@@ -465,6 +476,89 @@ fn arpeggiate(s: &mut Session, p: &Value) -> Result<Value> {
     let from = notes.len();
     notes.extend(run);
     Ok(json!({"indexes": new_indexes(from, notes), "removed": gone.len()}))
+}
+
+/// The channel's arpeggiator played out into its score, as playback plays it: the first sounding
+/// note of each chord plays the arpeggio over the keys that start with it. The channel's other
+/// settings (transpose, length, echoes, layers…) are left to play the written notes.
+fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
+    let ch = index(p, "channel", s.channel)?;
+    let live = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?;
+    let (id, set) = (live.id, &live.settings);
+    if set.arp() == 0 {
+        return Err(bad(format!("channel {ch} has no arpeggio to write: its arpeggiator is off")));
+    }
+    // The arpeggiator alone, over the length the channel gives a note; the length is taken back off
+    // what it writes, as the channel scales the written notes when they play.
+    let arp = ChannelSettings {
+        arp: set.arp,
+        arp_range: set.arp_range,
+        arp_rate: set.arp_rate,
+        arp_gate: set.arp_gate,
+        arp_repeat: set.arp_repeat,
+        gate: set.gate,
+        ..ChannelSettings::default()
+    };
+    let (gate, alone) = (f64::from(arp.gate()), [Channel { settings: arp, ..Channel::default() }]);
+    let notes = notes_mut(s, p)?;
+    let sounds = |n: &&Note| !n.muted && !n.slide;
+    let (mut written, mut made, mut gone) = (Vec::with_capacity(notes.len()), Vec::new(), 0);
+    let (mut chord, mut events) = (Vec::with_capacity(MAX_CHORD), Vec::with_capacity(channel::MAX_EVENTS));
+    for n in notes.iter() {
+        if !sounds(&n) {
+            written.push(n.clone());
+            continue;
+        }
+        gone += 1;
+        let mut together = notes.iter().filter(sounds).filter(|m| m.start == n.start);
+        if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
+            continue;
+        }
+        chord.clear();
+        chord.extend(std::iter::once(n).chain(together).take(MAX_CHORD).map(|m| Tone {
+            key: m.key,
+            cutoff: m.cutoff,
+            resonance: m.resonance,
+            release: m.release,
+            porta: m.porta,
+        }));
+        Tone::order(&mut chord);
+        let played = Played {
+            key: n.key,
+            vel: n.vel,
+            pan: n.pan,
+            fine: 0.0,
+            cutoff: n.cutoff,
+            resonance: n.resonance,
+            release: n.release,
+            len: f64::from(n.len.max(1)),
+            seed: n.start.wrapping_mul(131).wrapping_add(id),
+            porta: n.porta,
+        };
+        events.clear();
+        channel::expand(&alone, 0, &played, &chord, &mut events);
+        if made.len().saturating_add(events.len()) > MAX_NEW {
+            return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
+        }
+        for e in &events {
+            made.push(written.len());
+            written.push(Note {
+                start: to_tick(i64::from(n.start) + e.at.round() as i64),
+                len: to_len((e.len / gate).round() as i64),
+                key: e.key,
+                cutoff: e.cutoff,
+                resonance: e.resonance,
+                release: e.release,
+                porta: e.porta,
+                ..n.clone()
+            });
+        }
+    }
+    *notes = written;
+    if let Some(live) = s.edit().channels.get_mut(ch) {
+        live.settings.arp = 0.0;
+    }
+    Ok(json!({"indexes": made, "removed": gone}))
 }
 
 fn strum(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1101,6 +1195,47 @@ mod tests {
         let mut s = session(&chord);
         run(&mut s, "note.arpeggiate", json!({"direction": "down", "grid": 48}));
         assert_eq!(notes(&s)[1..], [(0, 48, 67), (48, 48, 64)]);
+    }
+
+    #[test]
+    fn write_arpeggio_plays_the_channel_arpeggio_out_once() {
+        // A held triad and a lone note on an ascending arpeggio, a step a note, each held half its step.
+        let written = [(0, 96, 60), (0, 96, 64), (0, 96, 67), (192, 24, 50)];
+        let mut s = session(&written);
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))), "no arpeggio to write");
+        run(&mut s, "channel.settings", json!({"arp": "up", "arp_gate": 0.5}));
+        let r = run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        assert_eq!((r["indexes"].clone(), r["removed"].clone()), (json!([0, 1, 2, 3, 4]), json!(4)));
+        assert_eq!(notes(&s), [(0, 12, 60), (24, 12, 64), (48, 12, 67), (72, 12, 60), (192, 12, 50)]);
+        assert_eq!(s.project.channels[s.channel].settings.arp(), 0, "the arpeggiator is off, so the notes play once");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((notes(&s), s.project.channels[s.channel].settings.arp()), (written.to_vec(), 1), "one undo step brings back the chord and the arpeggiator");
+
+        // Whatever else the channel does, the written notes of a pitched channel sound as the arpeggio did
+        // (to the tick: a length scaled by the channel is written in whole ticks).
+        let dir = std::env::temp_dir().join(format!("loopcraft-write-arpeggio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("heard.mid").to_str().unwrap().to_string();
+        let heard = |s: &mut Session| {
+            run(s, "file.exportMidi", json!({"path": path, "what": "pattern", "expand": true}));
+            std::fs::read(&path).unwrap()
+        };
+        for settings in [
+            json!({"arp": "down", "arp_range": 2, "arp_rate": "1/2 step", "arp_repeat": 2}),
+            json!({"arp": "random", "gate": 0.5, "echoes": 2, "coarse": 5}),
+            json!({"arp": "up-down", "gate": 2, "arp_gate": 0.5}),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "channel.add", json!({"kind": "pluck"}));
+            for (start, len, key) in written {
+                run(&mut s, "note.add", json!({"start": start, "len": len, "key": key}));
+            }
+            run(&mut s, "channel.settings", settings.clone());
+            let before = heard(&mut s);
+            run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+            assert_eq!(heard(&mut s), before, "{settings}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
