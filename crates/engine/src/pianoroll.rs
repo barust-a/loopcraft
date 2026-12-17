@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use loopcraft_audio::channel::{self, Event, Played, Tone};
-use loopcraft_project::{Channel, ChannelSettings, MAX_PATTERN_BARS, Note, PPQ, STEP, Tick};
+use loopcraft_project::{Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, Note, PPQ, STEP, Target, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -587,6 +587,14 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     if set.arp() == 0 {
         return Err(bad(format!("channel {ch} has no arpeggio to write: its arpeggiator is off")));
     }
+    // Arp goes off for every note the channel is given: a parent channel's would play differently, and
+    // automated settings play the arpeggio differently in the song than the stored ones write it.
+    if project.channels.iter().any(|c| c.settings.layer.contains(&live.id)) {
+        return Err(bad(format!("channel {ch} is layered under another channel, whose notes its arpeggiator also plays")));
+    }
+    if project.automation.iter().any(|a| matches!(a.target, Target::ChannelSetting { channel, .. } if channel == live.id)) {
+        return Err(bad(format!("channel {ch}'s settings are automated: its arpeggio plays differently in the song")));
+    }
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
     let ms = f64::from(project.tempo) * f64::from(PPQ) / 60_000.0;
     // The arpeggiator alone, over the length the channel gives a note; the length is taken back off
@@ -604,9 +612,12 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     let alone = [Channel { settings: arp, ..Channel::default() }];
     let mut written: Vec<Note> = score.iter().filter(|n| n.muted || n.slide).cloned().collect();
     let kept = written.len();
+    // (each chord's start, and the written notes of its arpeggio)
+    let mut chords: Vec<(Tick, std::ops::Range<usize>)> = Vec::new();
     let mut events = Vec::with_capacity(channel::MAX_EVENTS);
     for group in onsets(score).values() {
         let Some(n) = group.first() else { continue };
+        let from = written.len();
         events.clear();
         channel::expand(&alone, 0, &played(n, live.id), &chord_of(group), &mut events);
         let trigger = channel::start(live, n.start, swing, ms);
@@ -627,24 +638,39 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 ..(*n).clone()
             });
         }
+        chords.push((n.start, from..written.len()));
         if written.len() - kept > MAX_NEW {
             return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
         }
     }
-    if written.len() == kept {
-        return Err(bad(format!("channel {ch} has no notes in pattern {pattern} for its arpeggiator to play")));
+    let before = heard(&project.channels, ch, live.id, score, swing, ms);
+    if before.is_empty() {
+        return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
     }
     let mut off = project.channels.clone();
     if let Some(c) = off.get_mut(ch) {
         c.settings.arp = 0.0;
     }
-    if !alike(&off, &heard(&project.channels, ch, live.id, score, swing, ms), &heard(&off, ch, live.id, &written, swing, ms)) {
+    if !alike(&off, &before, &heard(&off, ch, live.id, &written, swing, ms)) {
         return Err(bad(format!(
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes or swing would play them differently"
         )));
     }
-    let (removed, made) = (score.len() - kept, (kept..written.len()).collect::<Vec<_>>());
+    // A chord plays its whole arpeggio when it starts inside the pattern's loop or a playlist clip of
+    // it; a written note only when it does. Every step must be on the same side as its chord.
     let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
+    let clips = project.all_clips().filter_map(|c| match c.source {
+        ClipSource::Pattern { index } if index == pattern => Some((c.offset, c.offset.saturating_add(c.len))),
+        _ => None,
+    });
+    let split = |(a, b): (Tick, Tick)| {
+        let inside = |t: Tick| (a..b).contains(&t);
+        chords.iter().any(|(at, steps)| written.get(steps.clone()).unwrap_or_default().iter().any(|n| inside(n.start) != inside(*at)))
+    };
+    if std::iter::once((0, old_len)).chain(clips).any(split) {
+        return Err(bad(format!("channel {ch}'s arpeggio runs past the end of pattern {pattern}'s loop or into or out of a playlist clip of it")));
+    }
+    let (removed, made) = (score.len() - kept, (kept..written.len()).collect::<Vec<_>>());
     *notes_mut(s, p)? = written;
     // A pattern that follows its notes keeps the loop its arpeggio had.
     if s.project.pattern_len(pattern) != old_len {
@@ -1378,6 +1404,8 @@ mod tests {
         let long = [(0, 768, 60), (0, 768, 64), (0, 768, 67)];
         let mut s = pitched(&long, json!({"arp": "up", "gate": 0.5, "arp_gate": 0.5}));
         assert_eq!(s.project.pattern_len(s.pattern), 768);
+        // (A playlist clip of the whole pattern plays the chord and every step alike.)
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         assert_eq!((notes(&s).len(), s.project.pattern_len(s.pattern), s.project.patterns[s.pattern].bars), (16, 768, 2));
         run(&mut s, "edit.undo", json!({}));
@@ -1413,6 +1441,28 @@ mod tests {
         let mut s = pitched(&triad, json!({"arp": "up"}));
         s.edit().swing = 1.0;
         refused(&mut s, "a written step on an off-beat sixteenth would be swung");
+        // A parent channel's notes play the child's arpeggio too: it would lose it.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        let child = s.channel;
+        run(&mut s, "channel.layer", json!({"channel": 0, "children": [child]}));
+        refused(&mut s, "a parent layer");
+        // Automated settings play the arpeggio differently in the song than the stored ones write it.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        let (id, gate) = (s.project.channels[s.channel].id, ChannelSettings::FIELDS.iter().position(|f| f.desc.id == "gate").unwrap());
+        s.edit().automation.push(loopcraft_project::AutomationClip { target: Target::ChannelSetting { channel: id, setting: gate }, ..Default::default() });
+        refused(&mut s, "automated Length");
+        // A chord the key range leaves silent has no arpeggio to write.
+        refused(&mut pitched(&triad, json!({"arp": "up", "key_low": 72, "key_high": 84})), "a silent chord");
+        // A clip that starts inside the arpeggio skips its chord but would play its later steps.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 24, "len": 360}));
+        refused(&mut s, "a trimmed clip");
+        // A chord near the end of a pattern set to one bar rings past its loop; written steps there never play.
+        let mut s = pitched(&[(336, 96, 60), (336, 96, 64), (336, 96, 67)], json!({"arp": "up"}));
+        let at = s.pattern;
+        s.edit().patterns[at].bars = 1;
+        refused(&mut s, "past the loop");
         // Nothing to write leaves the arpeggiator on for the patterns that use it.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         run(&mut s, "note.mute", json!({"muted": true}));

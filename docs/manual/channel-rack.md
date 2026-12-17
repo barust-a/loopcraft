@@ -142,10 +142,11 @@ To edit an arpeggio note by note, choose **Write arpeggio to piano roll** in the
 (`pianoRoll.writeArpeggio`). It writes what the arpeggiator plays of the channel's chords in the
 current pattern into its piano roll and switches **Arp** off so the notes play once. The other
 settings (Length, Transpose, Echoes) still apply to the written notes, and a pattern that follows
-its notes keeps its length. When the written notes could not play as the arpeggio did (a key
-range that leaves out part of the chord, a layer, more echoes than one note makes, or swing that
-would move an off-beat step), nothing changes and the message says why. One undo brings back the
-chords and the arpeggiator.
+its notes keeps its length. When the written notes could not play as the arpeggio did, nothing
+changes and the message says why: a key range that leaves out part of the chord or all of it, a
+layer under or over the channel, automated channel settings, more echoes than one note makes,
+swing that would move an off-beat step, or an arpeggio that runs past the pattern's loop or across
+the edge of a playlist clip of it. One undo brings back the chords and the arpeggiator.
 
 ## Layers
 
