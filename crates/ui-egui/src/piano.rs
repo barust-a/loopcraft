@@ -886,18 +886,15 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         app.session.view.piano.ghosts = !ghosts_on;
     }
     egui::Popup::context_menu(&resp).show(|ui| {
-        for c in project.channels.iter().filter(|c| c.id != ch.id) {
-            let shown = !set.hidden_ghosts.contains(&c.id);
-            let row = widgets::MenuRow::new(c.name.as_str()).mark(widgets::Mark::Tick(shown));
-            if widgets::menu_entry(app, ui, "piano.ghosts", &c.id.to_string(), &c.name, row, true) {
-                let hidden = &mut app.session.view.piano.hidden_ghosts;
-                if shown {
-                    hidden.insert(c.id);
-                } else {
-                    hidden.remove(&c.id);
+        widgets::menu_scroll(ui, "piano.ghosts", |ui| {
+            for (i, c) in project.channels.iter().enumerate().filter(|(i, _)| *i != channel) {
+                let shown = set.ghost_shown(pattern, c.id);
+                let row = widgets::MenuRow::new(c.name.as_str()).mark(widgets::Mark::Tick(shown));
+                if widgets::menu_entry(app, ui, "piano.ghosts", &c.id.to_string(), &c.name, row, true) {
+                    app.exec("piano.ghost", json!({"pattern": pattern, "channel": i, "shown": !shown}));
                 }
             }
-        }
+        });
     });
     let r = cell(22.0);
     let hint = "Ghost lock: ghost notes cannot be grabbed. Unlocked, a click on one edits its channel";
@@ -1086,7 +1083,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .channels
                 .iter()
                 .enumerate()
-                .filter(|(i, c)| *i != channel && !set.hidden_ghosts.contains(&c.id))
+                .filter(|(i, c)| *i != channel && set.ghost_shown(pattern, c.id))
                 .flat_map(|(i, c)| pat.notes.get(&c.id).into_iter().flatten().map(move |n| (i, n)))
         })
         .collect();
@@ -2923,7 +2920,7 @@ mod tests {
             click(h, item);
         }
         pick(&mut h, &format!("piano.ghosts.{pad}"));
-        assert!(h.state().session.view.piano.hidden_ghosts.contains(&pad));
+        assert!(!h.state().session.view.piano.ghost_shown(0, pad));
         // The hidden pad draws through; the bass is still there to switch to.
         click_cell(&mut h, 300.0, 64, Modifiers::NONE);
         assert_eq!((h.state().session.channel, notes(&h).len()), (0, 1), "a lead note drawn over the hidden pad");

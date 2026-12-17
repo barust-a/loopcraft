@@ -1447,8 +1447,11 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
 
 /// Keeps an open import dialog that names its pattern (a file dropped on the piano roll) on that
 /// pattern as the patterns move: `now` gives a pattern's new place by its old one, or nothing when
-/// it is gone, and then the dialog closes rather than import into whatever took its place.
+/// it is gone, and then the dialog closes rather than import into whatever took its place. The
+/// piano roll's hidden ghost channels follow their patterns the same way.
 pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
+    let hidden = std::mem::take(&mut s.view.piano.hidden_ghosts);
+    s.view.piano.hidden_ghosts = hidden.into_iter().filter_map(|(was, ids)| Some((now(was)?, ids))).collect();
     let Some(dialog) = &mut s.view.midi_import else { return };
     let Some(was) = dialog.options.pattern else { return };
     match now(was) {

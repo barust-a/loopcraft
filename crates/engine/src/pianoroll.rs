@@ -15,7 +15,7 @@ use loopcraft_project::{Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, apply_note, cmd, flag, need, notes_mut, text};
+use crate::commands::{Command, apply_note, cmd, flag, index, missing, need, notes_mut, text};
 use crate::{Error, Result, Session};
 
 macro_rules! addressed {
@@ -26,6 +26,7 @@ macro_rules! addressed {
 
 pub const COMMANDS: &[Command] = &[
     cmd("piano.snap", "Piano roll snap", "", "", crate::arrange::SNAP_PARAMS, |s, p| crate::arrange::set_snap(&mut s.view.piano.snap, p)),
+    cmd("piano.ghost", "Ghost channel", "", "", "channel (index), shown (true|false), pattern? (default the current one)", ghost),
     cmd(
         "note.quantize",
         "Quantize notes",
@@ -1004,8 +1005,9 @@ pub struct State {
     pub root: u8,
     /// Whether the pattern's other channels show behind the grid.
     pub ghosts: bool,
-    /// The channels, by [`loopcraft_project::Channel::id`], whose notes are kept out of the ghosts.
-    pub hidden_ghosts: std::collections::BTreeSet<u32>,
+    /// Per pattern (by its place), the channels (by [`loopcraft_project::Channel::id`]) whose notes
+    /// are kept out of its ghosts. Set by `piano.ghost`.
+    pub hidden_ghosts: BTreeMap<usize, BTreeSet<u32>>,
     /// The notes the draw and paint tools lay down are slide notes ([`Note::slide`]).
     pub slide: bool,
     /// The notes the draw and paint tools lay down are portamento notes ([`Note::porta`]).
@@ -1036,7 +1038,34 @@ impl Default for State {
     }
 }
 
+/// `piano.ghost`: shows or hides one channel's notes among a pattern's ghosts.
+fn ghost(s: &mut Session, p: &Value) -> Result<Value> {
+    let pattern = index(p, "pattern", s.pattern)?;
+    if pattern >= s.project.patterns.len() {
+        return Err(missing("pattern", pattern));
+    }
+    let channel = index(p, "channel", s.channel)?;
+    let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
+    let shown = flag(p, "shown").ok_or_else(|| Error::BadParam("'shown' (true|false) is required".into()))?;
+    let all = &mut s.view.piano.hidden_ghosts;
+    let hidden = all.entry(pattern).or_default();
+    if shown {
+        hidden.remove(&id);
+    } else {
+        hidden.insert(id);
+    }
+    if hidden.is_empty() {
+        all.remove(&pattern);
+    }
+    Ok(json!({"pattern": pattern, "channel": channel, "shown": shown}))
+}
+
 impl State {
+    /// Whether the channel with this id shows among the ghosts of the pattern at `pattern`.
+    pub fn ghost_shown(&self, pattern: usize, id: u32) -> bool {
+        !self.hidden_ghosts.get(&pattern).is_some_and(|hidden| hidden.contains(&id))
+    }
+
     /// The highlighted scale as its name and tones; `None` when off.
     pub fn highlighted(&self) -> Option<(&'static str, &'static [u8])> {
         SCALES.iter().find(|scale| scale.0 == self.scale).copied()
@@ -1697,6 +1726,34 @@ mod tests {
         run(&mut s, "view.closeAll", json!({}));
         assert_eq!(s.view.piano, State { stamp: "major".into(), key_height: 20.0, ..State::default() });
         assert_eq!(s.inspect()["view"]["piano"]["stamp"], "major", "inspect shows them");
+    }
+
+    #[test]
+    fn a_ghost_channel_is_hidden_in_its_own_pattern_and_follows_it() {
+        let mut s = Session::default();
+        let pad = s.project.channels[2].id;
+        run(&mut s, "pattern.add", json!({}));
+        // Hidden in the first pattern only; the second keeps it.
+        assert_eq!(run(&mut s, "piano.ghost", json!({"pattern": 0, "channel": 2, "shown": false})), json!({"pattern": 0, "channel": 2, "shown": false}));
+        assert!(!s.view.piano.ghost_shown(0, pad) && s.view.piano.ghost_shown(1, pad));
+        assert_eq!(s.inspect()["view"]["piano"]["hidden_ghosts"], json!({"0": [pad]}), "inspect shows it");
+        // It goes with its pattern as the patterns move, and with it when it is deleted.
+        run(&mut s, "pattern.moveDown", json!({"pattern": 0}));
+        assert!(s.view.piano.ghost_shown(0, pad) && !s.view.piano.ghost_shown(1, pad));
+        run(&mut s, "piano.ghost", json!({"pattern": 1, "channel": 2, "shown": true}));
+        assert!(s.view.piano.hidden_ghosts.is_empty(), "shown again, nothing is left over");
+        run(&mut s, "piano.ghost", json!({"pattern": 1, "channel": 2, "shown": false}));
+        run(&mut s, "pattern.remove", json!({"pattern": 1}));
+        assert!(s.view.piano.hidden_ghosts.is_empty());
+        // Another project starts with every ghost shown.
+        run(&mut s, "piano.ghost", json!({"channel": 2, "shown": false}));
+        run(&mut s, "file.new", json!({}));
+        assert!(s.view.piano.hidden_ghosts.is_empty());
+        // What is not there, or not said, is refused and changes nothing.
+        for bad in [json!({"channel": 99, "shown": false}), json!({"pattern": 9, "channel": 1, "shown": false}), json!({"channel": 1})] {
+            assert!(s.execute("piano.ghost", &bad).is_err(), "{bad}");
+        }
+        assert!(s.view.piano.hidden_ghosts.is_empty());
     }
 
     #[test]

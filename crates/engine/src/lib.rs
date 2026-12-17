@@ -663,6 +663,8 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        // Hidden ghosts name the old project's patterns and channels.
+        self.view.piano.hidden_ghosts.clear();
         midiio::forget_places(self);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.

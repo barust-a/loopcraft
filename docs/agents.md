@@ -353,8 +353,10 @@ without `--bridge`) has no window and is not affected.
   unsaved changes (its buttons are `confirm.save`, `confirm.dontsave`, `confirm.cancel`).
 - `engine.inspect` shows the view too: under `view`, which windows are open and which float
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
-  ghost switch (`piano`), with the ids of the channels kept out of the ghosts (`hidden_ghosts`; a
-  right-click on `piano.ghosts` lists them as `piano.ghosts.<channel id>`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
+  ghost switch (`piano`), and per pattern place the ids of the channels kept out of its ghosts
+  (`hidden_ghosts`, emptied by another project). `piano.ghost` with `channel`, `shown` and
+  `pattern?` shows or hides one; a right-click on `piano.ghosts` lists them as
+  `piano.ghosts.<channel id>`. `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
   it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
   to `<id>.5`, none). Execute the command with the same id and a `snap` parameter of `auto`
   (Line), `step`, `beat`, `bar`, `none` or `null` (Main).
