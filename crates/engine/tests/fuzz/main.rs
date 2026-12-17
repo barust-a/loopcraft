@@ -495,6 +495,20 @@ fn sound_render(s: &Session, rng: &mut Rng) -> Result<(), String> {
 /// tests of a loaded, instrumented run keep the render off the CPU, so it measures the runner.
 const RENDER_BUDGET: Duration = Duration::from_secs(10);
 
+/// The factor on [`RENDER_BUDGET`] for a sampled run: one that sets `CRAFT_HOSTILE_DIVISOR` above 1,
+/// as the coverage job does for its instrumented build. Its renders measured 12.4 to 15.7 s against
+/// the 10 s budget, and twice that is the 20 s the sweep already allows one step before it calls the
+/// step a hang (see `fuzz`). The divisor itself is not the factor: it samples cases, it does not
+/// make each render faster.
+const INSTRUMENTED_FACTOR: u32 = 2;
+
+/// The budget for this run: [`RENDER_BUDGET`] on the normal gate, [`INSTRUMENTED_FACTOR`] times it
+/// when `CRAFT_HOSTILE_DIVISOR` (the same variable the hostile-input sweeps sample by) is above 1.
+fn render_budget() -> Duration {
+    let sampled = std::env::var("CRAFT_HOSTILE_DIVISOR").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|divisor| divisor > 1);
+    if sampled { RENDER_BUDGET * INSTRUMENTED_FACTOR } else { RENDER_BUDGET }
+}
+
 /// The CPU time the calling thread has used, on Linux (`CLOCK_THREAD_CPUTIME_ID`). `None` where the
 /// platform has no such clock: the render is then timed by the wall clock.
 #[cfg(target_os = "linux")]
@@ -536,8 +550,9 @@ pub fn rendered(project: &Arc<Project>, bank: &Arc<SampleBank>, rng: &mut Rng) -
     // The faster of the two renders is held to the limit: a render that never ends or runs away is slow
     // both times, while one that the other tests on a loaded or instrumented runner starved once is not.
     let fastest = took.min(took_again);
-    if fastest > RENDER_BUDGET {
-        return Err(format!("rendering {mode:?} {span:?} took {took:?} and then {took_again:?}, and made {} frames", first.frames()));
+    let budget = render_budget();
+    if fastest > budget {
+        return Err(format!("rendering {mode:?} {span:?} took {took:?} and then {took_again:?} (budget {budget:?}), and made {} frames", first.frames()));
     }
     if fingerprint(&first) != fingerprint(&second) {
         return Err(format!("rendering {mode:?} {span:?} twice gave two different results"));
