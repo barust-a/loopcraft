@@ -239,6 +239,13 @@ mod tests {
         assert_eq!(names(&s), "ABCD");
         // Find first empty picks the first without notes, used or not.
         assert_eq!(run(&mut s, "pattern.firstEmpty", json!({}))["pattern"], 1);
+        // Find next empty looks after the selected pattern only, and makes one past the end.
+        for id in ["pattern.nextEmpty", "pattern.nextEmptyNoName"] {
+            let mut s = session();
+            run(&mut s, "pattern.select", json!({"pattern": 2}));
+            assert_eq!((run(&mut s, id, json!({}))["pattern"].clone(), s.pattern, names(&s).as_str()), (json!(3), 3, "ABCD"), "{id}");
+            assert_eq!((run(&mut s, id, json!({}))["pattern"].clone(), s.pattern, s.project.patterns.len()), (json!(4), 4, 5), "{id}");
+        }
         // Nothing but empty patterns: one stays, the selected one.
         let mut empty = Session::default();
         run(&mut empty, "pattern.add", json!({"name": "Two"}));
@@ -270,13 +277,16 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"pattern": 1, "track": 4, "start": 5 * bar}));
         let (clips, tracks) = (s.project.clips.clone(), s.project.tracks.len());
         assert_eq!(run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 2})), json!({"patterns": [4, 5], "clips": 4}));
-        // The original's clips went; the others stay as they were.
-        assert_eq!(s.project.clips[..3], [clips[0].clone(), clips[1].clone(), clips[4].clone()]);
-        let placed = &s.project.clips[3..];
-        let at: Vec<(usize, u32, ClipSource)> = placed.iter().map(|c| (c.track, c.start, c.source.clone())).collect();
+        // The original's clips went, each to its first channel's clip; every other clip keeps its
+        // index (the playlist's selection names clips by index), and the rest come at the end.
+        let others = [0, 1, 4].map(|i| s.project.clips[i].clone());
+        assert_eq!(others, [0, 1, 4].map(|i| clips[i].clone()));
         let pattern = |index| ClipSource::Pattern { index };
-        assert_eq!(at, [(3, bar, pattern(4)), (4, bar, pattern(5)), (3, 5 * bar, pattern(4)), (5, 5 * bar, pattern(5))]);
-        assert!(placed.iter().all(|c| c.len == clips[2].len));
+        let at = |s: &Session, i: &[usize]| {
+            i.iter().map(|i| (s.project.clips[*i].track, s.project.clips[*i].start, s.project.clips[*i].source.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(at(&s, &[2, 5, 3, 6]), [(3, bar, pattern(4)), (4, bar, pattern(5)), (3, 5 * bar, pattern(4)), (5, 5 * bar, pattern(5))]);
+        assert!([2, 3, 5, 6].iter().all(|i| s.project.clips[*i].len == clips[2].len));
         // Each bar plays each channel once, from a pattern of its own.
         let channel = |i: usize| s.project.channels[i].id;
         let only = |i: usize| s.project.patterns[i].notes.keys().copied().collect::<Vec<_>>();
@@ -291,7 +301,64 @@ mod tests {
         s.edit().tracks[3].locked = true;
         s.edit().tracks.truncate(6);
         run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 2}));
-        let at: Vec<(usize, u32)> = s.project.clips[3..].iter().map(|c| (c.track, c.start)).collect();
-        assert_eq!((at, s.project.tracks.len()), (vec![(4, bar), (5, bar), (5, 5 * bar), (6, 5 * bar)], 7));
+        let lanes: Vec<(usize, u32)> = at(&s, &[2, 5, 3, 6]).into_iter().map(|(t, start, _)| (t, start)).collect();
+        assert_eq!((lanes, s.project.tracks.len()), (vec![(4, bar), (5, bar), (5, 5 * bar), (6, 5 * bar)], 7));
+    }
+
+    /// A two-channel pattern at bars 2 and 6 on track 3, alone in the playlist.
+    fn placed_twice() -> (Session, u32) {
+        let mut s = Session::default();
+        let bar = s.project.bar_ticks();
+        run(&mut s, "note.add", json!({"pattern": 0, "channel": 0, "start": 0, "key": 60}));
+        run(&mut s, "note.add", json!({"pattern": 0, "channel": 1, "start": 96, "key": 64}));
+        for start in [bar, 5 * bar] {
+            run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 3, "start": start}));
+        }
+        (s, bar)
+    }
+
+    /// The clips split from one stand by themselves, sound as the original did, and never pile up
+    /// on one lane: where that cannot be, nothing is placed.
+    #[test]
+    fn split_clips_are_ungrouped_keep_their_sound_and_never_overlap() {
+        // A grouped original: its channels' clips leave the group, the other member stays in it.
+        let (mut s, bar) = placed_twice();
+        run(&mut s, "pattern.add", json!({"name": "Other"}));
+        run(&mut s, "playlist.addClip", json!({"pattern": 1, "track": 0, "start": 0}));
+        for clip in &mut s.edit().clips {
+            clip.group = 7;
+        }
+        run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 0}));
+        let groups: Vec<u32> = s.project.clips.iter().map(|c| c.group).collect();
+        assert_eq!(groups, [0, 0, 7, 0, 0]);
+
+        // A muted track's clips stay silent, on a muted track added for the second channel.
+        let (mut s, _) = placed_twice();
+        s.edit().tracks[3].muted = true;
+        s.edit().tracks.truncate(4);
+        run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 0}));
+        assert_eq!(s.project.clips.iter().map(|c| c.track).collect::<Vec<_>>(), [3, 3, 4, 4]);
+        assert!((0..s.project.clips.len()).all(|i| !s.project.track_audible(s.project.clips[i].track)));
+
+        // Soloed in a muted group, a new track would end the solo; with a full playlist there is
+        // no lane at all. Either way nothing changes, and the error says why.
+        let (mut s, _) = placed_twice();
+        let group = run(&mut s, "playlist.groupTracks", json!({"from": 3, "to": 3}))["group"].clone();
+        run(&mut s, "playlist.trackGroup", json!({"group": group, "muted": true}));
+        run(&mut s, "playlist.soloTrack", json!({"track": 3}));
+        assert!(s.project.track_audible(3));
+        let kept = s.project.clone();
+        let err = s.execute("pattern.splitByChannelAndPlace", &json!({"pattern": 0})).unwrap_err().to_string();
+        assert!(err.contains("end the solo") && std::sync::Arc::ptr_eq(&kept, &s.project), "{err}");
+
+        let mut s = placed_twice().0;
+        let last = loopcraft_project::MAX_TRACKS - 1;
+        s.edit().tracks.resize(last + 1, loopcraft_project::Track::default());
+        for clip in &mut s.edit().clips {
+            clip.track = last;
+        }
+        let kept = s.project.clone();
+        let err = s.execute("pattern.splitByChannelAndPlace", &json!({"pattern": 0})).unwrap_err().to_string();
+        assert!(err.contains(&format!("tick {bar}")) && std::sync::Arc::ptr_eq(&kept, &s.project), "{err}");
     }
 }

@@ -59,13 +59,16 @@ selector's list in the toolbar: click the pattern name, then right-click a patte
 | Move up, Move down | Moves it one place. Dragging a pattern in the list moves it to any place |
 | Merge with next | Adds the next pattern's notes to this one and removes the next. Notes in the same place are both kept. Clips of the removed pattern play the merged one |
 | Split by channel | Makes one new pattern for each channel that has notes. The original and the playlist stay as they are |
-| Split by channel and place | Splits the same way, then puts the new patterns where the original played: each of its playlist clips gives way to one clip per channel at the same time, on that clip's track and the free tracks below it. The original pattern stays in the list |
+| Split by channel and place | Splits the same way, then puts the new patterns where the original played: each of its playlist clips gives way to one clip per channel at the same time, on that clip's track and the free tracks below it that are muted or not as it is (or on a track added at the end). Each new clip is out of any clip group, so it is edited alone. When no such track can be had (a full playlist, or a solo a new track would end), nothing is placed and the status says why. The original pattern stays in the list |
 | Delete | Removes the pattern and its playlist clips. A project always keeps one pattern |
 
 The Patterns menu also has:
 
 - **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>): selects the first pattern without notes,
   or makes one.
+- **Find next empty** (<kbd>F4</kbd>): selects the next pattern without notes after the selected
+  one, or makes one, and asks for its name. <kbd>Ctrl</kbd>+<kbd>F4</kbd> does the same without
+  asking.
 - **Delete unused**: removes every pattern that has no notes and no playlist clip.
 
 Playlist clips follow their pattern when patterns move or go, and all of this can be undone.
@@ -95,6 +98,7 @@ Right-click a channel's name.
 | Layer selected channels under this one, Clear layer | See [Layers](#layers) |
 | Route to free mixer track | Gives the channel a mixer track nothing else uses |
 | Move up, Move down, Clone, Delete | Act on the channel, or on the selection |
+| Sort by name, Sort by mixer track | Reorders the whole rack: alphabetically (channels of the same name by mixer track), or by mixer track (channels on the same track keep their order). Only the rows move; each channel keeps its sound, notes and mixer track. One undo puts the old order back |
 | Save state…, Load state… | Writes the channel's sound to a `.loopchan` file, or takes one over: the instrument, the [channel settings](#channel-settings), level, pan, pitch, name and colour. The channel keeps its notes, its mixer track, its group and its layer |
 
 ## Selecting several channels
