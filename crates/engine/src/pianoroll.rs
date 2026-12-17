@@ -656,18 +656,26 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes or swing would play them differently"
         )));
     }
-    // A chord plays its whole arpeggio when it starts inside the pattern's loop or a playlist clip of
-    // it; a written note only when it does. Every step must be on the same side as its chord.
+    // Arp is the channel's own: its chords in the other patterns must play as they do without it.
+    let elsewhere = project.patterns.iter().enumerate().filter(|(i, _)| *i != pattern).filter_map(|(_, pat)| pat.notes.get(&live.id));
+    if elsewhere.into_iter().any(|other| !alike(&off, &heard(&project.channels, ch, live.id, other, swing, ms), &heard(&off, ch, live.id, other, swing, ms))) {
+        return Err(bad(format!("channel {ch}'s arpeggiator also plays its notes in other patterns, which switching it off would change")));
+    }
+    // A chord plays its whole arpeggio when it plays (swing and time shift applied) inside the pattern's
+    // loop or a playlist clip of it; a written note only when it does. Every step must be on the same
+    // side as its chord.
     let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
-    let clips = project.all_clips().filter_map(|c| match c.source {
-        ClipSource::Pattern { index } if index == pattern => Some((c.offset, c.offset.saturating_add(c.len))),
-        _ => None,
-    });
+    let mut clips = project.all_clips().filter(|c| matches!(c.source, ClipSource::Pattern { index } if index == pattern)).peekable();
+    // A tempo curve moves the written notes against an arpeggio timed from its chord's start.
+    if clips.peek().is_some() && project.automation.iter().any(|a| matches!(a.target, Target::Tempo)) {
+        return Err(bad(format!("the song's tempo is automated: pattern {pattern}'s arpeggio would play its steps at other times as notes")));
+    }
+    let windows = std::iter::once((0, old_len)).chain(clips.map(|c| (c.offset, c.offset.saturating_add(c.len))));
     let split = |(a, b): (Tick, Tick)| {
-        let inside = |t: Tick| (a..b).contains(&t);
+        let inside = |t: Tick| (f64::from(a)..f64::from(b)).contains(&channel::start(live, t, swing, ms));
         chords.iter().any(|(at, steps)| written.get(steps.clone()).unwrap_or_default().iter().any(|n| inside(n.start) != inside(*at)))
     };
-    if std::iter::once((0, old_len)).chain(clips).any(split) {
+    if windows.into_iter().any(split) {
         return Err(bad(format!("channel {ch}'s arpeggio runs past the end of pattern {pattern}'s loop or into or out of a playlist clip of it")));
     }
     let (removed, made) = (score.len() - kept, (kept..written.len()).collect::<Vec<_>>());
@@ -1458,6 +1466,21 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 24, "len": 360}));
         refused(&mut s, "a trimmed clip");
+        // Shifted 50 ms late, the last step plays past a clip that ends after it is written.
+        let mut s = pitched(&triad, json!({"arp": "up", "offset": 50}));
+        s.edit().tempo = 120.0;
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 76}));
+        refused(&mut s, "a shifted step past the clip's end");
+        // The same chord in another pattern would lose its arpeggio.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        run(&mut s, "pattern.clone", json!({}));
+        refused(&mut s, "another pattern's arpeggio");
+        // A tempo curve times written steps differently from an arpeggio timed from its chord.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        s.edit().automation.push(loopcraft_project::AutomationClip { target: Target::Tempo, ..Default::default() });
+        refused(&mut s, "an automated tempo");
         // A chord near the end of a pattern set to one bar rings past its loop; written steps there never play.
         let mut s = pitched(&[(336, 96, 60), (336, 96, 64), (336, 96, 67)], json!({"arp": "up"}));
         let at = s.pattern;

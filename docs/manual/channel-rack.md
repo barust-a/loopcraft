@@ -145,8 +145,10 @@ settings (Length, Transpose, Echoes) still apply to the written notes, and a pat
 its notes keeps its length. When the written notes could not play as the arpeggio did, nothing
 changes and the message says why: a key range that leaves out part of the chord or all of it, a
 layer under or over the channel, automated channel settings, more echoes than one note makes,
-swing that would move an off-beat step, or an arpeggio that runs past the pattern's loop or across
-the edge of a playlist clip of it. One undo brings back the chords and the arpeggiator.
+swing that would move an off-beat step, an arpeggio that plays past the pattern's loop or across
+the edge of a playlist clip of it, chords of the channel in other patterns that would lose their
+arpeggio, or a tempo curve in a song that plays the pattern. One undo brings back the chords and
+the arpeggiator.
 
 ## Layers
 
