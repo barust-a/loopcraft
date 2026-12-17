@@ -1,6 +1,6 @@
 //! Recording options and the recording in progress: the Options-menu switches (count-in, start on
-//! input, blend, loop record, step edit, auto scrolling), the pass over a pattern that played notes
-//! are recorded in, step recording, and the score log of what was played lately.
+//! input, blend, loop record, step edit, auto and smooth scrolling), the pass over a pattern that
+//! played notes are recorded in, step recording, and the score log of what was played lately.
 //!
 //! A frontend arms Record (`transport.record`), sends every key of the typing keyboard and of its
 //! MIDI inputs through `record.key`, and while a pattern plays with Record armed reports the pass
@@ -36,7 +36,9 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("options.loopRecord", "Loop record", "Options/Loop record", "", ON, |s, p| option(s, p, |o| &mut o.loop_record)),
     cmd("options.punch", "Punch in and out", "Options/Punch in and out", "", ON, |s, p| option(s, p, |o| &mut o.punch)),
+    cmd("options.rememberStart", "Remember start position", "Options/Remember start position", "", ON, |s, p| option(s, p, |o| &mut o.remember_start)),
     cmd("options.autoScroll", "Auto scrolling", "Options/Auto scrolling", "", ON, |s, p| option(s, p, |o| &mut o.auto_scroll)),
+    cmd("options.smoothScroll", "Smooth scrolling", "Options/Smooth scrolling", "", ON, |s, p| option(s, p, |o| &mut o.smooth_scroll)),
     cmd("options.recordAutomation", "Record automation", "Options/Record automation", "", ON, |s, p| option(s, p, |o| &mut o.record_automation)),
     cmd("transport.record", "Record", "", "Shift+R", ON, |s, p| {
         s.live.armed = flag(p, "on").unwrap_or(!s.live.armed);
@@ -98,11 +100,16 @@ pub struct RecordOptions {
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
     pub auto_scroll: bool,
+    /// Following scrolls on every frame, the playhead held mid-window; off, a page at a time.
+    pub smooth_scroll: bool,
     /// With Record armed and the song playing, a parameter that is moved writes its automation clip
     /// (see [`crate::autoedit`]).
     pub record_automation: bool,
     /// An audio take keeps only what falls inside the time selection, else the loop region.
     pub punch: bool,
+    /// Stop goes back to the song position last set (a click on the ruler), not to the start, so
+    /// every take starts there.
+    pub remember_start: bool,
 }
 
 impl Default for RecordOptions {
@@ -114,8 +121,10 @@ impl Default for RecordOptions {
             loop_record: true,
             step_edit: false,
             auto_scroll: true,
+            smooth_scroll: false,
             record_automation: false,
             punch: false,
+            remember_start: false,
         }
     }
 }
@@ -129,6 +138,9 @@ pub struct Live {
     pub step: Tick,
     /// A recording was cancelled: a frontend capturing audio lets its take go and resets this.
     pub cancelled: bool,
+    /// The song position the last `transport.seek` set: where Stop goes back to while
+    /// [`RecordOptions::remember_start`] is on.
+    pub start: f64,
     /// The keys that are down.
     held: u32,
     sounding_channels: BTreeMap<u32, Arc<u32>>,
@@ -381,6 +393,13 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"on": s.record.step_edit, "step": s.live.step}))
 }
 
+/// The revision `Session::run` leaves the edit this command made since `before` at: the same
+/// one when the project is as it was (it then puts `before` back).
+fn committed(s: &Session, before: &Arc<Project>) -> u64 {
+    let unchanged = Arc::ptr_eq(before, &s.project) || (**before == *s.project && loopcraft_project::same_effects(before, &s.project));
+    s.revision + u64::from(!unchanged)
+}
+
 /// Step edit: a rest moves the cursor on, or with keys down lengthens the chord they wrote.
 fn rest(s: &mut Session, p: &Value) -> Result<Value> {
     if s.record.step_edit {
@@ -390,15 +409,17 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
                 if chord.revision == s.revision {
                     // Up to the last tick, never shorter than it was written.
                     let len = chord.len.saturating_add(grid).min(MAX_TICK.saturating_sub(step)).max(chord.len);
-                    let mut revision = chord.revision;
+                    let before = s.project.clone();
                     if len > chord.len
                         && let Some(notes) = s.edit().patterns.get_mut(chord.pattern).and_then(|p| p.notes.get_mut(&chord.channel))
                     {
-                        chord.notes.iter().filter_map(|&i| notes.get_mut(i)).for_each(|n| n.len = len);
-                        // This command's edit is one more revision.
-                        revision += 1;
+                        for &i in &chord.notes {
+                            if let Some(n) = notes.get_mut(i) {
+                                n.len = len;
+                            }
+                        }
                     }
-                    s.live.stepped = Some(Chord { len, revision, ..chord });
+                    s.live.stepped = Some(Chord { len, revision: committed(s, &before), ..chord });
                 } else {
                     // Its notes were edited meanwhile: the chord ends as it is, and the rest follows it.
                     s.live.advance(chord.len);
@@ -412,9 +433,9 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
-/// score log remembers it, with Record armed it starts a song that waits for input, and in step
-/// edit with the song stopped it is written at the step cursor (replacing what starts there when
-/// the cursor was stepped back to it). Keys held together share a step.
+/// score log remembers it, it starts a song that waits for input, and in step edit with the song
+/// stopped it is written at the step cursor (replacing what starts there when the cursor was
+/// stepped back to it). Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
@@ -433,39 +454,31 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
             pass.channel = None;
             pass.played.insert(ch.id);
         }
-        let armed = s.live.armed;
         let playing = s.with_renderer(|r| {
-            if armed {
-                r.go();
-            }
+            r.go();
             r.playing
         });
         if s.record.step_edit && !playing {
-            let step = s.live.step;
-            // A later key of a chord joins it where it was written, while nothing else was edited.
-            let joined = s
-                .live
-                .stepped
-                .take()
-                .filter(|chord| chord.revision == s.revision)
-                .and_then(|chord| Some((s.project.channels.iter().position(|c| c.id == chord.channel)?, chord)));
-            let (channel, mut chord) = match joined {
-                Some(joined) => joined,
+            let (step, before) = (s.live.step, s.project.clone());
+            let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
+            // A later key of a chord joins it where it was written: in the pattern and on the
+            // channel it plays on, while nothing else was edited.
+            let joined = s.live.stepped.take().filter(|chord| chord.revision == s.revision && (chord.pattern, chord.channel) == (s.pattern, id));
+            let mut chord = match joined {
+                Some(chord) => chord,
                 None => {
-                    let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
                     let chord = Chord { pattern: s.pattern, channel: id, notes: Vec::new(), len: step_grid(p), revision: 0 };
                     // Only where the cursor was stepped back: not in another pattern or channel selected since.
                     if s.live.revisit.take() == Some((chord.pattern, id)) {
                         notes_mut(s, &json!({"pattern": chord.pattern, "channel": channel}))?.retain(|n| n.start != step);
                     }
-                    (channel, chord)
+                    chord
                 }
             };
             let note = json!({"pattern": chord.pattern, "channel": channel, "start": step, "key": key, "len": chord.len, "vel": p.get("vel")});
             let added = core(s, "note.add", &note)?;
             chord.notes.extend(added["index"].as_u64().map(|i| i as usize));
-            // The note added is this command's edit: one more revision when it returns.
-            chord.revision = s.revision + 1;
+            chord.revision = committed(s, &before);
             s.live.stepped = Some(chord);
         }
     }
@@ -638,10 +651,11 @@ fn dump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// What Play starts with: nothing unless Record is armed; then the wait for input, else the count-in.
+    /// What Play starts with: the wait for input when it is on, armed or not; else the count-in
+    /// with Record armed; else nothing.
     pub(crate) fn lead_in(&self) -> LeadIn {
         match (self.live.armed, self.record.start_on_input, self.record.precount) {
-            (true, true, _) => LeadIn::Input,
+            (_, true, _) => LeadIn::Input,
             (true, false, true) => LeadIn::Count,
             _ => LeadIn::None,
         }
@@ -658,8 +672,10 @@ impl Session {
             "options.stepEdit" => o.step_edit,
             "options.loopRecord" => o.loop_record,
             "options.autoScroll" => o.auto_scroll,
+            "options.smoothScroll" => o.smooth_scroll,
             "options.recordAutomation" => o.record_automation,
             "options.punch" => o.punch,
+            "options.rememberStart" => o.remember_start,
             "options.monitorInput" => self.monitor_input,
             "options.metronome" => self.metronome,
             "options.typingKeyboard" => self.typing_keyboard,
@@ -730,6 +746,8 @@ mod tests {
             ("options.stepEdit", "step_edit", false),
             ("options.loopRecord", "loop_record", true),
             ("options.autoScroll", "auto_scroll", true),
+            ("options.smoothScroll", "smooth_scroll", false),
+            ("options.rememberStart", "remember_start", false),
         ] {
             assert_eq!((s.checked(id), &s.inspect()["options"][name]), (Some(default), &json!(default)), "{id}");
             assert_eq!(run(&mut s, id, json!({}))["on"], !default);
@@ -738,7 +756,7 @@ mod tests {
         }
         assert!(s.checked("file.save").is_none() && s.checked("options.metronome") == Some(false) && !s.can_undo() && !s.dirty);
 
-        // Play counts in or waits only with Record armed; the wait wins over the count.
+        // Play counts in only with Record armed; the wait wins over the count.
         let lead_in = |s: &Session| s.with_renderer(|r| (r.lead_in, r.leading()));
         run(&mut s, "options.precount", json!({}));
         run(&mut s, "transport.play", json!({}));
@@ -756,8 +774,54 @@ mod tests {
         assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
         run(&mut s, "record.key", json!({"key": 60}));
         assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)), "the first note starts the song");
+        run(&mut s, "transport.stop", json!({}));
+
+        // Unarmed, the wait still holds Play, and the note that ends it is heard but not written.
         run(&mut s, "transport.record", json!({"on": false}));
-        assert_eq!(lead_in(&s).0, LeadIn::None);
+        run(&mut s, "transport.play", json!({}));
+        assert_eq!(lead_in(&s), (LeadIn::Input, LeadIn::Input));
+        run(&mut s, "record.key", json!({"key": 60}));
+        assert_eq!((lead_in(&s).1, s.inspect()["transport"]["playing"].clone()), (LeadIn::None, json!(true)));
+        assert!(notes(&s).is_empty());
+        run(&mut s, "transport.stop", json!({}));
+        run(&mut s, "options.startOnInput", json!({"on": false}));
+        assert_eq!(lead_in(&s).0, LeadIn::None, "unarmed, the count-in does not hold Play");
+    }
+
+    #[test]
+    fn stop_goes_back_to_the_remembered_start_while_the_switch_is_on() {
+        let mut s = Session::default();
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        let pos = |s: &Session| s.with_renderer(|r| r.pos_ticks());
+        // Plays into the next bar and stops, twice: where each Stop leaves the playhead.
+        let takes = |s: &mut Session| {
+            [0; 2].map(|_| {
+                run(s, "transport.play", json!({}));
+                s.with_renderer(|r| r.seek(r.pos_ticks() + 384.0));
+                run(s, "transport.stop", json!({}));
+                pos(s)
+            })
+        };
+        let bar = |n: f64| (n - 1.0) * 384.0;
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [0.0; 2], "off: Stop goes back to the start");
+
+        run(&mut s, "options.rememberStart", json!({"on": true}));
+        run(&mut s, "transport.seek", json!({"tick": bar(5.0)}));
+        assert_eq!(takes(&mut s), [bar(5.0); 2], "every take starts where the ruler was clicked");
+        run(&mut s, "transport.seek", json!({"tick": bar(3.0)}));
+        assert_eq!(takes(&mut s), [bar(3.0); 2], "the latest seek wins");
+        // A jump to a marker sets it as a click on the marker does.
+        run(&mut s, "marker.add", json!({"tick": 1152}));
+        run(&mut s, "transport.toMarker", json!({"delta": 1}));
+        assert_eq!(takes(&mut s), [bar(4.0); 2]);
+
+        // Switching mode forgets it, and so does turning the switch off.
+        run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+        assert_eq!(takes(&mut s), [0.0; 2]);
+        run(&mut s, "transport.seek", json!({"tick": 96}));
+        run(&mut s, "options.rememberStart", json!({"on": false}));
+        assert_eq!(takes(&mut s), [0.0; 2]);
     }
 
     #[test]
@@ -1300,6 +1364,27 @@ mod tests {
         key(&mut s, 77, true);
         assert_eq!(key(&mut s, 77, false), 384);
         assert_eq!(notes(&s), [(96, 40, 24), (336, 77, 48)]);
+
+        // Corrected to the very note it was, it still lengthens while held.
+        key(&mut s, 78, true);
+        key(&mut s, 78, false);
+        step(&mut s, "record.back");
+        key(&mut s, 78, true);
+        assert_eq!(step(&mut s, "record.rest"), 384);
+        assert_eq!(key(&mut s, 78, false), 480);
+        assert_eq!(notes(&s)[2..], [(384, 78, 96)]);
+
+        // A key struck on another channel selected meanwhile is written there, not into the held chord.
+        let other = run(&mut s, "channel.add", json!({}))["channel"].as_u64().unwrap_or(0) as usize;
+        run(&mut s, "channel.select", json!({"channel": 0}));
+        key(&mut s, 79, true);
+        run(&mut s, "channel.select", json!({"channel": other}));
+        key(&mut s, 80, true);
+        key(&mut s, 79, false);
+        assert_eq!(key(&mut s, 80, false), 528);
+        assert_eq!(notes(&s), [(480, 80, 48)]);
+        run(&mut s, "channel.select", json!({"channel": 0}));
+        assert_eq!(notes(&s).last(), Some(&(480, 79, 48)));
 
         // At the last tick a held note keeps the length it was written with.
         let near = MAX_TICK - 10;
