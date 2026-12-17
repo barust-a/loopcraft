@@ -1,5 +1,5 @@
 //! Piano-roll tools: quantize, legato, chords, arpeggios, strumming, humanising, flipping, scale
-//! snapping, slicing, chopping, thinning and gluing, the claw machine and flams, the level tools (scale levels, an LFO over
+//! snapping, fitting into a register, slicing, chopping, thinning and gluing, the claw machine and flams, the level tools (scale levels, an LFO over
 //! velocity, pan, fine pitch, filter cutoff or resonance) and the per-note switches and amounts (mute, slide, portamento, fine pitch,
 //! transpose, length, and all of them at once in `note.props`). Each addresses `channel?`,
 //! `pattern?` and `indexes?` (every note when omitted) like `note.edit`; `note.stamp` lays down a
@@ -133,6 +133,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         addressed!(", key (0–11), scale (as note.scale's kind): note.scale under the names the generators use"),
         |s, p| snap_to(s, p, "key", "scale"),
+    ),
+    cmd(
+        "note.range",
+        "Fit to range",
+        "",
+        "",
+        addressed!(", low (0–116: the register's lowest key), high? (its highest, at least an octave above low; default low + 11): notes outside move by whole octaves into it"),
+        fit_range,
     ),
     cmd("note.slice", "Slice notes", "", "", addressed!(", tick"), slice),
     cmd("note.glue", "Glue notes", "", "", addressed!(""), glue),
@@ -523,6 +531,18 @@ fn snap_to(s: &mut Session, p: &Value, root: &str, kind: &str) -> Result<Value> 
     let tones = choice(p, kind, SCALES, None)?;
     let (notes, indexes) = picked(s, p)?;
     Ok(change(notes, &indexes, |n| n.key = nearest_in_scale(n.key, root, tones)))
+}
+
+/// Moves the picked notes by whole octaves into `low..=high`; it spans an octave or more, so every pitch has a key there.
+fn fit_range(s: &mut Session, p: &Value) -> Result<Value> {
+    let low = ranged(p, "low", 0.0, 116.0, None)? as i64;
+    let high = ranged(p, "high", (low + 11) as f64, 127.0, Some((low + 11) as f64))? as i64;
+    let (notes, indexes) = picked(s, p)?;
+    Ok(change(notes, &indexes, |n| {
+        let key = i64::from(n.key);
+        let fitted = if key < low { low + (key - low).rem_euclid(12) } else if key > high { high - (high - key).rem_euclid(12) } else { key };
+        n.key = fitted.clamp(0, 127) as u8;
+    }))
 }
 
 /// A level every note has: the least and the most it takes, and where the note keeps it.
@@ -1351,6 +1371,10 @@ mod tests {
             ("note.chop", json!({"grid": 0})),
             ("note.chop", json!({"gate": 2})),
             ("note.limit", json!({"key": 0})),
+            ("note.range", json!({})),
+            ("note.range", json!({"low": 117})),
+            ("note.range", json!({"low": 60, "high": 70})),
+            ("note.range", json!({"low": 60, "high": 128})),
             ("note.props", json!({"velocity": 2})),
             ("note.props", json!({"muted": 1})),
             ("note.props", json!({"relative": true, "pan": 3})),
@@ -1472,6 +1496,23 @@ mod tests {
         run(&mut b, "note.scale", json!({"root": 0, "kind": "major"}));
         assert_eq!(a.project, b.project);
         assert_eq!((nearest_in_scale(61, 0, SCALES[0].1), nearest_in_scale(127, 1, SCALES[8].1), nearest_in_scale(0, 1, SCALES[8].1)), (60, 126, 1));
+    }
+
+    #[test]
+    fn range_moves_the_picked_notes_by_octaves_into_the_register() {
+        let mut s = session(&[(0, 24, 48), (96, 36, 72), (48, 24, 84)]);
+        run(&mut s, "note.props", json!({"velocity": 0.3, "indexes": [0]}));
+        let before = s.project.clone();
+        // The Cs an octave under and over C5–B5 both land on C5; the unpicked one stays.
+        assert_eq!(run(&mut s, "note.range", json!({"low": 60, "indexes": [0, 1]}))["changed"], 2);
+        assert_eq!(notes(&s), [(0, 24, 60), (96, 36, 60), (48, 24, 84)]);
+        assert_eq!(stored(&s)[0].vel, 0.3);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
+        // A wider register keeps what is inside it and brings the rest to the nearest octave within.
+        let mut s = session(&[(0, 24, 30), (0, 24, 70), (0, 24, 127)]);
+        assert_eq!(run(&mut s, "note.range", json!({"low": 60, "high": 80}))["changed"], 2);
+        assert_eq!(notes(&s).iter().map(|n| n.2).collect::<Vec<_>>(), [66, 70, 79]);
     }
 
     #[test]
