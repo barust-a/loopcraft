@@ -114,6 +114,10 @@ controller. From then on that controller moves the parameter. The hint bar says 
   heard.
 - **Multilink** (also **Options ▸ Multilink to controllers**): every control you tweak waits for a
   controller; move one for each, in the same order.
+- **Options ▸ Controller pickup**: a linked knob or fader leaves its parameter where it stands until
+  you move the control to the parameter's value (or across it); from then on the parameter follows.
+  Change the parameter another way and the controller picks it up again the same way. While off, the
+  first move takes effect at once. The setting is remembered between runs.
 - The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they
   move their parameter instead of holding or bending the notes; unlinked, they keep playing the
   selected channel.

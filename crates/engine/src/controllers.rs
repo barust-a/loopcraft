@@ -13,12 +13,14 @@
 //! onto a target's own range (automation clips go the same way). Controller moves, and links
 //! learned from one, are not undo steps: a hardware knob has no "before" to go back to, and a
 //! sweep would bury the history. Undoing an earlier step takes the moves made since with it.
+//! With pickup on (`options.midiPickup`) a controller moves its parameter only once it has
+//! reached or crossed where the parameter stands (`picks_up`).
 //!
 //! What another device's clock says arrives as `controller.clock`: its start, continue, stop and
 //! song position move the transport, and the tempo the frontend works out from its clocks
 //! (`loopcraft_midi::sync::Follower`) becomes the project's, neither of them undo steps.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use loopcraft_audio::{LeadIn, Renderer};
 use loopcraft_midi::sync::{MAX_POSITION, Rate};
@@ -54,6 +56,7 @@ pub const COMMANDS: &[Command] = &[
         "on? (toggles when omitted), fps? (24|25|30 frames a second, non-drop; switches it on)",
         timecode,
     ),
+    cmd("options.midiPickup", "Controller pickup", "Options/Controller pickup", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_pickup)),
     cmd("options.multilink", "Multilink to controllers", "Options/Multilink to controllers", "", ON, multilink),
     cmd("view.remoteControl", "Remote control", "View/Remote control", "", OPEN, |s, p| toggle(s, p, |v| &mut v.remote_control)),
     cmd("view.touchController", "Touch controller", "View/Touch controller", "", OPEN, |s, p| toggle(s, p, |v| &mut v.touch_controller)),
@@ -91,6 +94,9 @@ pub const COMMANDS: &[Command] = &[
 pub struct Switches {
     /// Linked controllers move their parameters.
     pub midi_remote: bool,
+    /// A linked controller takes over its parameter only once it reaches where the parameter
+    /// stands, so the parameter does not jump to wherever the knob happens to be.
+    pub midi_pickup: bool,
     /// The notes that play are also sent to the MIDI output port.
     pub midi_output: bool,
     /// MIDI clock, start, continue, stop and song position follow the transport on the MIDI output port.
@@ -105,7 +111,15 @@ pub struct Switches {
 
 impl Default for Switches {
     fn default() -> Self {
-        Switches { midi_remote: false, midi_output: false, midi_sync: false, midi_clock_in: false, midi_timecode: false, timecode_fps: Rate::default().fps() }
+        Switches {
+            midi_remote: false,
+            midi_pickup: false,
+            midi_output: false,
+            midi_sync: false,
+            midi_clock_in: false,
+            midi_timecode: false,
+            timecode_fps: Rate::default().fps(),
+        }
     }
 }
 
@@ -136,6 +150,10 @@ pub struct Controllers {
     pub linking: Option<(usize, usize)>,
     /// The tempo last heard from an external clock, once one has been followed.
     pub clock_in: Option<f32>,
+    /// Per controller (MIDI channel, controller number): the value it last sent, and the level
+    /// (0–1) its move left its parameter at, `None` while it has not taken the parameter over.
+    #[serde(skip)]
+    heard: HashMap<(u8, u8), (f32, Option<f32>)>,
 }
 
 impl Controllers {
@@ -143,6 +161,7 @@ impl Controllers {
     pub fn checked(&self, id: &str) -> Option<bool> {
         Some(match id {
             "options.midiRemote" => self.switches.midi_remote,
+            "options.midiPickup" => self.switches.midi_pickup,
             "options.midiOutput" => self.switches.midi_output,
             "options.midiSync" => self.switches.midi_sync,
             "options.midiClockIn" => self.switches.midi_clock_in,
@@ -169,6 +188,7 @@ impl Controllers {
     pub(crate) fn forget(&mut self) {
         (self.last_tweaked, self.learned, self.linking) = (None, None, None);
         self.learning.clear();
+        self.heard.clear();
     }
 
     fn wait_for(&mut self, target: Target) {
@@ -362,6 +382,10 @@ fn learn(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn connect(s: &mut Session, link: ControllerLink) -> Result<usize> {
+    // Where the controller left its old parameter says nothing about the new one.
+    if let Some(heard) = s.controllers.heard.get_mut(&(link.channel, link.cc)) {
+        heard.1 = None;
+    }
     relink(&mut s.edit().controllers, link)
 }
 
@@ -395,16 +419,35 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.controllers.switches.midi_remote {
         return Ok(json!({"ignored": true}));
     }
-    if let Some(link) = s.controllers.learn(&s.project, (channel, cc)) {
+    // The move that learns a link takes its parameter over at once.
+    let learned = s.controllers.learn(&s.project, (channel, cc));
+    let fresh = learned.is_some();
+    if let Some(link) = learned {
         connect(s, link)?;
     }
     let Some(target) = s.project.controllers.iter().find(|l| (l.channel, l.cc) == (channel, cc)).map(|l| l.target.clone()) else {
         return Ok(json!({"linked": false}));
     };
+    let (before, left) = s.controllers.heard.get(&(channel, cc)).map_or((None, None), |&(before, left)| (Some(before), left));
+    if s.controllers.switches.midi_pickup && !fresh && !picks_up(s.project.automation_level(&target), before, left, value) {
+        s.controllers.heard.insert((channel, cc), (value, None));
+        return Ok(json!({"linked": true, "target": target, "pickup": true}));
+    }
     s.edit().apply_automation(&target, value);
+    let left = s.project.automation_level(&target);
+    s.controllers.heard.insert((channel, cc), (value, left));
     // Not an undo step (see the module notes), but still a change worth saving.
     s.dirty = true;
     Ok(json!({"linked": true, "target": target}))
+}
+
+/// Whether a controller that sends `value` takes over a parameter standing at `level` (0–1): it
+/// already has (the parameter is where its last move `left` it), it is within a step of a 7-bit
+/// controller of it, or it has crossed it since it last sent `before`. A parameter the project
+/// keeps no level for is taken at once.
+fn picks_up(level: Option<f32>, before: Option<f32>, left: Option<f32>, value: f32) -> bool {
+    let Some(level) = level else { return true };
+    left == Some(level) || (value - level).abs() <= 1.0 / 127.0 || before.is_some_and(|before| (before - level) * (value - level) <= 0.0)
 }
 
 #[cfg(test)]
@@ -562,6 +605,47 @@ mod tests {
         run(&mut s, "channel.remove", json!({"channel": 0}));
         assert_eq!(target_name(&s, &Target::ChannelVolume { channel: 1 }), "(gone)");
         run(&mut s, "controller.input", json!({"cc": 20, "value": 0.0}));
+    }
+
+    #[test]
+    fn with_pickup_a_controller_takes_its_parameter_over_only_once_it_reaches_it() {
+        let mut s = Session::default();
+        let cc = |s: &mut Session, value: f32| run(s, "controller.input", json!({"cc": 7, "value": value}));
+        let fader = Target::InsertVolume { insert: 1 };
+        let level = |s: &Session| s.project.automation_level(&fader).unwrap();
+        run(&mut s, "controller.link", json!({"target": {"type": "insert-volume", "insert": 1}, "cc": 7}));
+        run(&mut s, "options.midiRemote", json!({"on": true}));
+        assert_eq!(run(&mut s, "options.midiPickup", json!({})), json!({"on": true}));
+        assert_eq!((s.controllers.checked("options.midiPickup"), &s.inspect()["controllers"]["midi_pickup"]), (Some(true), &json!(true)));
+        s.edit().apply_automation(&fader, 0.75);
+
+        // Below the fader it holds; across it the controller takes over and the fader follows.
+        assert_eq!(cc(&mut s, 0.1)["pickup"], json!(true));
+        cc(&mut s, 0.5);
+        assert_eq!(level(&s), 0.75, "held at 75% until the crossing");
+        assert!(cc(&mut s, 0.8).get("pickup").is_none());
+        assert_eq!(level(&s), 0.8);
+        cc(&mut s, 0.6);
+        assert_eq!(level(&s), 0.6, "once taken over it follows both ways");
+
+        // Moved by hand, the fader waits for the controller again; a controller within a step of it takes it over.
+        s.edit().apply_automation(&fader, 0.3);
+        cc(&mut s, 0.9);
+        assert_eq!(level(&s), 0.3);
+        cc(&mut s, 0.305);
+        cc(&mut s, 0.2);
+        assert_eq!(level(&s), 0.2);
+
+        // A new link waits too: where the controller left its old parameter says nothing of the new one.
+        s.edit().apply_automation(&Target::ChannelVolume { channel: 1 }, 0.9);
+        run(&mut s, "controller.link", json!({"target": {"type": "channel-volume", "channel": 1}, "cc": 7}));
+        cc(&mut s, 0.3);
+        assert_eq!(s.project.channels[0].volume, 0.9);
+
+        // With pickup off the first move takes effect at once.
+        run(&mut s, "options.midiPickup", json!({}));
+        cc(&mut s, 0.4);
+        assert_eq!(s.project.channels[0].volume, 0.4);
     }
 
     #[test]
