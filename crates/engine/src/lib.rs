@@ -313,6 +313,13 @@ fn prune(project: &mut Arc<Project>) {
             pattern.notes.retain(|_, notes| !notes.is_empty());
         }
     }
+    // A channel's id may be handed out again once it is gone: its hidden ghosts go with it.
+    let ids: Vec<u32> = project.channels.iter().map(|c| c.id).collect();
+    if project.patterns.iter().any(|pattern| pattern.hidden_ghosts.iter().any(|id| !ids.contains(id))) {
+        for pattern in &mut Arc::make_mut(project).patterns {
+            pattern.hidden_ghosts.retain(|id| ids.contains(id));
+        }
+    }
     // A copied plugin plays a copy of its own.
     if !project.uids_given() {
         Arc::make_mut(project).give_uids();
@@ -479,9 +486,6 @@ impl Session {
             let now = ids(&self.project);
             self.view.rack.selected.retain(|id| now.contains(id));
             self.live.retain_channels(&now);
-            let ghosts = &mut self.view.piano.hidden_ghosts;
-            ghosts.values_mut().for_each(|hidden| hidden.retain(|id| now.contains(id)));
-            ghosts.retain(|_, hidden| !hidden.is_empty());
         }
         audioedit::check(self);
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
@@ -645,7 +649,6 @@ impl Session {
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        pianoroll::follow_history(&mut self.view.piano.hidden_ghosts, &self.project.patterns, &p.patterns);
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
         midiio::forget_places(self);
@@ -678,8 +681,6 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
-        // Hidden ghosts name the old project's patterns and channels.
-        self.view.piano.hidden_ghosts.clear();
         self.live.retain_channels(&[]);
         midiio::forget_places(self);
         self.live.follow_patterns(&|_| None);

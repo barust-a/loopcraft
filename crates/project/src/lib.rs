@@ -4,7 +4,7 @@
 //! every knob of every plugin the same way.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,11 +145,14 @@ pub struct Pattern {
     pub notes: BTreeMap<u32, Vec<Note>>,
     /// The length in bars the pattern is set to; 0 follows the notes (see [`Project::pattern_len`]).
     pub bars: u32,
+    /// The channels, by id, whose notes the piano roll leaves out of this pattern's ghosts.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_ghosts: BTreeSet<u32>,
 }
 
 impl Default for Pattern {
     fn default() -> Self {
-        Pattern { name: "Pattern 1".into(), color: [72, 128, 150], notes: BTreeMap::new(), bars: 0 }
+        Pattern { name: "Pattern 1".into(), color: [72, 128, 150], notes: BTreeMap::new(), bars: 0, hidden_ghosts: BTreeSet::new() }
     }
 }
 
@@ -991,6 +994,10 @@ pub struct Project {
     pub arrangement: usize,
     /// The line a jump in song playback waits for: a jump marker's, and one asked for while the song plays.
     pub jumps: perform::Quantize,
+    /// A pattern clip that starts inside a note plays what is left of it from the clip's start;
+    /// off, only the notes that start inside the clip sound. Left out of the file when off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub play_cut_notes: bool,
 }
 
 /// The note values a beat can be: whole, half, quarter, eighth, sixteenth, thirty-second.
@@ -1025,6 +1032,7 @@ impl Default for Project {
             arrangements: vec![Arrangement { name: "Arrangement 1".into(), ..Arrangement::default() }],
             arrangement: 0,
             jumps: perform::Quantize::None,
+            play_cut_notes: false,
         };
         for (i, (name, kind)) in [("Kick", 0.0), ("Clap", 2.0), ("Hat", 3.0), ("Snare", 1.0)].into_iter().enumerate() {
             let mut plugin = Plugin::new(PluginKind::DrumSynth);
