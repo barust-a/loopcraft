@@ -77,7 +77,12 @@ pub(crate) const TOOLS: &[Tool] = &[
         command: "note.strum",
         fields: &[("amount", "Ticks apart", Input::Number(-TIMING, TIMING, 6.0, 1.0)), ("alternate", "Alternate", Input::Switch)],
     },
-    Tool { id: "chop", label: "Chop", command: "note.chop", fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05))] },
+    Tool {
+        id: "chop",
+        label: "Chop",
+        command: "note.chop",
+        fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05)), ("align", "Align to", Input::Choice(&["note", "score"]))],
+    },
     Tool {
         id: "claw",
         label: "Claw machine",
@@ -148,7 +153,7 @@ pub(crate) const TOOLS: &[Tool] = &[
         id: "range",
         label: "Fit to range",
         command: "note.range",
-        fields: &[("low", "Lowest key", Input::Number(0.0, 116.0, 60.0, 1.0)), ("high", "Highest key", Input::Number(11.0, 127.0, 71.0, 1.0))],
+        fields: &[("low", "Lowest key (MIDI)", Input::Number(0.0, 116.0, 60.0, 1.0)), ("high", "Highest key (MIDI)", Input::Number(11.0, 127.0, 71.0, 1.0))],
     },
     Tool { id: "length", label: "Length", command: "note.setLength", fields: &[("len", "Ticks", Input::Number(1.0, TICKS, 24.0, 6.0))] },
     Tool { id: "fine", label: "Fine pitch", command: "note.fine", fields: &[("cents", "Cents", Input::Number(-100.0, 100.0, 0.0, 5.0))] },
