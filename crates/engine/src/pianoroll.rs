@@ -238,9 +238,10 @@ pub fn chord_name(keys: impl IntoIterator<Item = u8>) -> Option<String> {
 }
 
 /// The chord ([`chord_name`]) the picked `indexes` of `notes` sound together: `None` unless every
-/// one of them sounds at one moment, so notes that follow one another name no chord.
+/// one of them that is not muted sounds at one moment, so notes that follow one another name no
+/// chord. Muted notes sound nothing and count for nothing.
 pub fn chord_sounding(notes: &[Note], indexes: &[usize]) -> Option<String> {
-    let picked: Vec<&Note> = indexes.iter().filter_map(|i| notes.get(*i)).collect();
+    let picked: Vec<&Note> = indexes.iter().filter_map(|i| notes.get(*i)).filter(|n| !n.muted).collect();
     let from = picked.iter().map(|n| i64::from(n.start)).max()?;
     let to = picked.iter().map(|n| end(n)).min()?;
     if from < to { chord_name(picked.iter().map(|n| n.key)) } else { None }
@@ -1149,6 +1150,15 @@ mod tests {
         assert_eq!(chord_sounding(&apart, &[0, 1, 2]), None);
         assert_eq!(chord_sounding(&together, &[]), None);
         assert_eq!(chord_sounding(&together, &[0, 1, 9]), None);
+        // With the third muted only C and G sound; unmuted, the triad is back.
+        let mut muted = together.clone();
+        muted[1].muted = true;
+        assert_eq!(chord_sounding(&muted, &[0, 1, 2]), None);
+        muted[1].muted = false;
+        assert_eq!(chord_sounding(&muted, &[0, 1, 2]).as_deref(), Some("C major"));
+        // A muted note that follows the others does not stop them naming their chord.
+        let late = [&together[..], &[Note { start: 400, len: 24, key: 70, muted: true, ..Note::default() }]].concat();
+        assert_eq!(chord_sounding(&late, &[0, 1, 2, 3]).as_deref(), Some("C major"));
     }
 
     #[test]

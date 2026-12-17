@@ -1810,19 +1810,24 @@ impl LoopcraftApp {
         if !self.session.typing_keyboard || ctx.text_edit_focused() {
             return;
         }
-        let events: Vec<(u8, bool)> = ctx.input(|i| {
+        let events: Vec<(u8, bool, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
-                        Some((typing_note(*key, *physical_key)?, *pressed))
+                    egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !pressed || !modifiers.any() => {
+                        Some((typing_note(*key, *physical_key)?, *pressed, modifiers.any()))
                     }
                     _ => None,
                 })
                 .collect()
         });
-        for (offset, pressed) in events {
-            self.play(loopcraft_project::ROOT_KEY + offset, pressed, None);
+        for (offset, pressed, modified) in events {
+            let note = loopcraft_project::ROOT_KEY + offset;
+            // A key let go with a modifier down still ends the note it holds, and touches nothing else.
+            if modified && !self.held.iter().any(|h| h.0 == note) {
+                continue;
+            }
+            self.play(note, pressed, None);
         }
     }
 
@@ -2164,11 +2169,10 @@ impl LoopcraftApp {
     /// song the playhead is.
     fn hint_bar(&self, p: &egui::Painter, well: Rect) {
         widgets::sunken(p, well, 5.0, t::INSET());
-        let (text, color) = self.hint_text();
+        let (text, color, chord) = self.hint_text();
         widgets::label(p, well.shrink2(vec2(8.0, 0.0)), &text, 12.5, color);
         // The chord is told to a screen reader as it changes, wherever the keyboard is: a status
         // that is always there, so that what it says next is heard.
-        let chord = self.held_chord().or_else(|| self.selection_chord());
         p.ctx().accesskit_node_builder(egui::Id::new("hint.chord"), |node| {
             node.set_role(egui::accesskit::Role::Status);
             node.set_live(egui::accesskit::Live::Polite);
@@ -2180,36 +2184,36 @@ impl LoopcraftApp {
         });
     }
 
-    /// The chord the keys held on the typing keyboard and MIDI inputs sound together.
-    fn held_chord(&self) -> Option<String> {
-        loopcraft_engine::pianoroll::chord_name(self.held.iter().map(|h| h.0))
-    }
-
-    /// What the hint bar says ([`Self::hint_bar`]), and in which colour.
-    fn hint_text(&self) -> (String, egui::Color32) {
+    /// What the hint bar says ([`Self::hint_bar`]), in which colour, and the chord it names, if
+    /// any: that of the keys held on the typing keyboard and MIDI inputs, else that of the piano
+    /// roll's selection.
+    fn hint_text(&self) -> (String, egui::Color32, Option<String>) {
+        let held = loopcraft_engine::pianoroll::chord_name(self.held.iter().map(|h| h.0));
+        let is_held = held.is_some();
+        let chord = held.or_else(|| self.selection_chord());
         let lead = match self.lead {
             LeadIn::None => "",
             LeadIn::Count => "Counting in: recording starts after one bar",
             LeadIn::Input => "Waiting for input: the first note or sound starts recording",
         };
-        if !self.status.is_empty() {
+        let (text, color) = if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
         } else if !self.notice.is_empty() {
             (self.notice.clone(), t::TEXT())
         } else if !lead.is_empty() {
             (lead.to_string(), t::ACCENT())
-        } else if let Some(chord) = self.held_chord() {
-            (chord, t::ACCENT())
-        } else if let Some(chord) = self.selection_chord() {
-            // Ahead of the hover hint, which the grid under the pointer that selected it gives too.
-            let text = if self.hint_shown.is_empty() { chord } else { format!("{chord} · {}", self.hint_shown) };
+        } else if let Some(chord) = &chord {
+            // A selected chord goes ahead of the hover hint, which the grid under the pointer that
+            // selected it gives too; a held one stands alone.
+            let text = if is_held || self.hint_shown.is_empty() { chord.clone() } else { format!("{chord} · {}", self.hint_shown) };
             (text, t::ACCENT())
         } else if !self.hint_shown.is_empty() {
             (self.hint_shown.clone(), t::TEXT())
         } else {
             let secs = self.session.secs_at(self.transport.tick);
             (format!("{}:{:02}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32, (secs.fract() * 100.0) as u32), t::TEXT_DIM())
-        }
+        };
+        (text, color, chord)
     }
 
     /// The top bar, two rows read left to right. Row one: the project panel, the transport,
@@ -3452,6 +3456,36 @@ mod tests {
         app.session.view.piano_roll = false;
         app.piano.selected = vec![0, 1, 2];
         assert_ne!(chord(&app), "C major", "only while the roll is open on them");
+    }
+
+    #[test]
+    fn typing_keys_let_go_with_a_modifier_down_end_their_notes_and_their_chord() {
+        let (mut app, _dir) = app("typing-release");
+        app.session.typing_keyboard = true;
+        let ctx = egui::Context::default();
+        let key = |app: &mut LoopcraftApp, key: egui::Key, pressed: bool, modifiers: egui::Modifiers| {
+            ctx.begin_pass(egui::RawInput {
+                events: vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }],
+                ..Default::default()
+            });
+            app.typing_keyboard(&ctx);
+            // No renderer to hand the font atlas to.
+            ctx.end_pass().textures_delta.clear();
+        };
+        // Z, C and B: C, E and G.
+        let triad = [egui::Key::Z, egui::Key::C, egui::Key::B];
+        for k in triad {
+            key(&mut app, k, true, egui::Modifiers::NONE);
+        }
+        assert_eq!(app.hint_text().0, "C major");
+        // A modifier starts nothing, and a key it is down for that holds nothing is left alone.
+        key(&mut app, egui::Key::X, true, egui::Modifiers::SHIFT);
+        key(&mut app, egui::Key::X, false, egui::Modifiers::SHIFT);
+        assert_eq!(app.held.len(), 3);
+        for k in triad {
+            key(&mut app, k, false, egui::Modifiers::SHIFT);
+        }
+        assert!(app.held.is_empty() && app.hint_text().2.is_none());
     }
 
     #[test]

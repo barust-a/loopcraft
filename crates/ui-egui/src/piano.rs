@@ -1845,7 +1845,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use loopcraft_engine::views::Snap;
     use loopcraft_engine::{Session, View};
 
