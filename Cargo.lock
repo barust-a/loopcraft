@@ -2484,6 +2484,7 @@ dependencies = [
  "loopcraft-dsp",
  "loopcraft-midi",
  "loopcraft-project",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
 ]
