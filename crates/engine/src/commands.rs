@@ -1259,6 +1259,13 @@ fn pattern_split(s: &mut Session, p: &Value, place: bool) -> Result<Value> {
         let at: Vec<usize> = (0..project.clips.len()).filter(|i| project.clips.get(*i).is_some_and(|c| c.source == was)).collect();
         for i in at {
             let Some(clip) = project.clips.get(i).cloned() else { continue };
+            // A frozen track's pattern clips are out of sight and silent: what took their place would be too.
+            if clip.frozen_original() {
+                return Err(Error::BadParam(format!(
+                    "track {} is frozen: unfreeze it (playlist.unfreezeTrack) to place the channels of its clips",
+                    clip.track
+                )));
+            }
             for (k, &index) in made.iter().enumerate() {
                 // Each channel's clip stands by itself: out of the original's group, so it is edited alone.
                 let split = Clip { track: split_lane(project, &clip)?, source: ClipSource::Pattern { index }, group: 0, ..clip.clone() };
@@ -1274,14 +1281,17 @@ fn pattern_split(s: &mut Session, p: &Value, place: bool) -> Result<Value> {
 }
 
 /// The track a clip split from `clip` goes on: the first from `clip`'s own down that is not
-/// locked, sounds as that one does and holds nothing else while the clip plays (the original's
-/// clips are on their way out); failing that, a track added at the end that sounds as it does
-/// without changing what any other track does. An error when there is neither.
+/// locked, sounds as that one does, is in sight when that one is (not folded away in its group)
+/// and holds nothing else while the clip plays (the original's clips are on their way out);
+/// failing that, a track added at the end that sounds as it does without ending a solo. An error
+/// when there is neither.
 fn split_lane(project: &mut Project, clip: &Clip) -> Result<usize> {
     let audible = project.track_audible(clip.track);
+    let folded = |t: usize| project.group_of(t).is_some_and(|g| g.folded);
     let clear = |t: usize| !project.clips.iter().any(|c| c.track == t && c.source != clip.source && c.start < clip.end() && c.end() > clip.start);
-    let open = (clip.track..project.tracks.len())
-        .find(|t| project.tracks.get(*t).is_some_and(|track| !track.locked) && project.track_audible(*t) == audible && clear(*t));
+    let open = (clip.track..project.tracks.len()).find(|t| {
+        project.tracks.get(*t).is_some_and(|track| !track.locked) && project.track_audible(*t) == audible && (!folded(*t) || folded(clip.track)) && clear(*t)
+    });
     if let Some(track) = open {
         return Ok(track);
     }
@@ -1292,17 +1302,17 @@ fn split_lane(project: &mut Project, clip: &Clip) -> Result<usize> {
             loopcraft_project::MAX_TRACKS
         )));
     }
-    let sounding: Vec<bool> = (0..project.tracks.len()).map(|t| project.track_audible(t)).collect();
-    project.tracks.push(Track { muted: !audible, ..Track::default() });
-    let added = project.tracks.len() - 1;
-    // (A new track that sounds ends a solo, which only holds while every other track is muted.)
-    if project.track_audible(added) != audible || sounding.iter().enumerate().any(|(t, was)| project.track_audible(t) != *was) {
+    // A solo holds only while every other track is muted: a new track that sounds would end it.
+    let tracks = &project.tracks;
+    let solo = tracks.iter().enumerate().any(|(i, t)| t.soloed && tracks.iter().enumerate().all(|(j, other)| j == i || other.muted));
+    if audible && solo {
         return Err(Error::BadParam(format!(
             "no free track below track {} that plays as it does for a channel's clip at tick {}: end the solo or clear a track below it",
             clip.track, clip.start
         )));
     }
-    Ok(added)
+    project.tracks.push(Track { muted: !audible, ..Track::default() });
+    Ok(project.tracks.len() - 1)
 }
 
 fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {

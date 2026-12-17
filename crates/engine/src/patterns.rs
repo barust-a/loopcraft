@@ -275,8 +275,22 @@ mod tests {
         }
         // Track 4 is taken at bar 6: that bar's second lane is the next one down.
         run(&mut s, "playlist.addClip", json!({"pattern": 1, "track": 4, "start": 5 * bar}));
-        let (clips, tracks) = (s.project.clips.clone(), s.project.tracks.len());
+        let (clips, tracks, before) = (s.project.clips.clone(), s.project.tracks.len(), s.project.clone());
         assert_eq!(run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 2})), json!({"patterns": [4, 5], "clips": 4}));
+        // Played, each channel sounds at bars 2 and 6 just as the original played it there: once.
+        let rate = 22050;
+        let song = |project: &loopcraft_project::Project, silent: usize| {
+            let mut alone = project.clone();
+            alone.channels[silent].muted = true;
+            loopcraft_audio::render_offline(std::sync::Arc::new(alone), s.bank(), rate, loopcraft_audio::PlayMode::Song, 0.5).channels.swap_remove(0)
+        };
+        let frames = (loopcraft_audio::ticks_to_secs(&before, bar) * f64::from(rate)) as usize;
+        for silent in [1, 0] {
+            let (was, now) = (song(&before, silent), song(&s.project, silent));
+            assert!(was.len() == now.len() && was.iter().zip(&now).all(|(a, b)| (a - b).abs() < 1e-4), "channel {} as the original played it", 1 - silent);
+            let loud = |b: usize| now.get(b * frames..(b + 1) * frames).map_or(0.0, |part| part.iter().fold(0.0f32, |m, x| m.max(x.abs())));
+            assert!(loud(1) > 0.01 && loud(5) > 0.01, "channel {} sounds at bars 2 and 6", 1 - silent);
+        }
         // The original's clips went, each to its first channel's clip; every other clip keeps its
         // index (the playlist's selection names clips by index), and the rest come at the end.
         let others = [0, 1, 4].map(|i| s.project.clips[i].clone());
@@ -340,16 +354,36 @@ mod tests {
         assert_eq!(s.project.clips.iter().map(|c| c.track).collect::<Vec<_>>(), [3, 3, 4, 4]);
         assert!((0..s.project.clips.len()).all(|i| !s.project.track_audible(s.project.clips[i].track)));
 
-        // Soloed in a muted group, a new track would end the solo; with a full playlist there is
-        // no lane at all. Either way nothing changes, and the error says why.
+        // A visible clip's channels stay in sight: a track folded away in its group is passed over.
         let (mut s, _) = placed_twice();
-        let group = run(&mut s, "playlist.groupTracks", json!({"from": 3, "to": 3}))["group"].clone();
-        run(&mut s, "playlist.trackGroup", json!({"group": group, "muted": true}));
-        run(&mut s, "playlist.soloTrack", json!({"track": 3}));
-        assert!(s.project.track_audible(3));
-        let kept = s.project.clone();
-        let err = s.execute("pattern.splitByChannelAndPlace", &json!({"pattern": 0})).unwrap_err().to_string();
-        assert!(err.contains("end the solo") && std::sync::Arc::ptr_eq(&kept, &s.project), "{err}");
+        let group = run(&mut s, "playlist.groupTracks", json!({"from": 4, "to": 4}))["group"].clone();
+        run(&mut s, "playlist.trackGroup", json!({"group": group, "folded": true}));
+        run(&mut s, "pattern.splitByChannelAndPlace", json!({"pattern": 0}));
+        assert_eq!(s.project.clips.iter().map(|c| c.track).collect::<Vec<_>>(), [3, 3, 5, 5]);
+
+        // Soloed, alone or in a muted group, a new track would end the solo; with a full playlist
+        // there is no lane at all; a frozen track's clips are out of reach. Each time nothing
+        // changes, and the error says why.
+        let refused = |s: &mut Session, why: &str| {
+            let kept = s.project.clone();
+            let err = s.execute("pattern.splitByChannelAndPlace", &json!({"pattern": 0})).unwrap_err().to_string();
+            assert!(err.contains(why) && std::sync::Arc::ptr_eq(&kept, &s.project), "{err}");
+        };
+        for grouped in [false, true] {
+            let (mut s, _) = placed_twice();
+            if grouped {
+                let group = run(&mut s, "playlist.groupTracks", json!({"from": 3, "to": 3}))["group"].clone();
+                run(&mut s, "playlist.trackGroup", json!({"group": group, "muted": true}));
+            }
+            run(&mut s, "playlist.soloTrack", json!({"track": 3}));
+            assert!(s.project.track_audible(3));
+            refused(&mut s, "end the solo");
+        }
+        let mut s = placed_twice().0;
+        for clip in &mut s.edit().clips {
+            clip.audio.frozen = 9;
+        }
+        refused(&mut s, "unfreeze it");
 
         let mut s = placed_twice().0;
         let last = loopcraft_project::MAX_TRACKS - 1;
@@ -357,8 +391,6 @@ mod tests {
         for clip in &mut s.edit().clips {
             clip.track = last;
         }
-        let kept = s.project.clone();
-        let err = s.execute("pattern.splitByChannelAndPlace", &json!({"pattern": 0})).unwrap_err().to_string();
-        assert!(err.contains(&format!("tick {bar}")) && std::sync::Arc::ptr_eq(&kept, &s.project), "{err}");
+        refused(&mut s, &format!("tick {bar}"));
     }
 }
