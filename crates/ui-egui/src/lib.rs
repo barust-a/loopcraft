@@ -2158,29 +2158,38 @@ impl LoopcraftApp {
         }
     }
 
-    /// The hint bar at the end of the bar's lower row: the last error, a notice, the lead-in, or
-    /// what the control under the pointer does; at rest, how far into the song the playhead is.
+    /// The hint bar at the end of the bar's lower row: the last error, a notice, the lead-in, the
+    /// chord the held keys sound, or what the control under the pointer does; at rest, the chord
+    /// the piano roll's selection sounds, or how far into the song the playhead is.
     fn hint_bar(&self, p: &egui::Painter, well: Rect) {
         widgets::sunken(p, well, 5.0, t::INSET());
-        let inner = well.shrink2(vec2(8.0, 0.0));
+        let (text, color) = self.hint_text();
+        widgets::label(p, well.shrink2(vec2(8.0, 0.0)), &text, 12.5, color);
+    }
+
+    /// What the hint bar says ([`Self::hint_bar`]), and in which colour.
+    fn hint_text(&self) -> (String, egui::Color32) {
         let lead = match self.lead {
             LeadIn::None => "",
             LeadIn::Count => "Counting in: recording starts after one bar",
             LeadIn::Input => "Waiting for input: the first note or sound starts recording",
         };
-        let (text, color) = if !self.status.is_empty() {
+        if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
         } else if !self.notice.is_empty() {
             (self.notice.clone(), t::TEXT())
         } else if !lead.is_empty() {
             (lead.to_string(), t::ACCENT())
+        } else if let Some(chord) = loopcraft_engine::pianoroll::chord_name(self.held.iter().map(|h| h.0)) {
+            (chord, t::ACCENT())
         } else if !self.hint_shown.is_empty() {
             (self.hint_shown.clone(), t::TEXT())
+        } else if let Some(chord) = self.selection_chord() {
+            (chord, t::ACCENT())
         } else {
             let secs = self.session.secs_at(self.transport.tick);
             (format!("{}:{:02}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32, (secs.fract() * 100.0) as u32), t::TEXT_DIM())
-        };
-        widgets::label(p, inner, &text, 12.5, color);
+        }
     }
 
     /// The top bar, two rows read left to right. Row one: the project panel, the transport,
@@ -3387,6 +3396,42 @@ mod tests {
             let room = well.with_max_x(well.right() - TEMPO_ARROWS);
             assert!(room.contains_rect(a.union(b)), "{tempo}: {:?} is not inside {room:?}", a.union(b));
         }
+    }
+
+    #[test]
+    fn the_hint_bar_names_the_chord_held_or_selected() {
+        let (mut app, _dir) = app("chord");
+        let chord = |app: &LoopcraftApp| app.hint_text().0;
+        // Held together: C major, then C minor.
+        for key in [60, 64, 67] {
+            app.play(key, true, None);
+        }
+        assert_eq!(chord(&app), "C major");
+        app.play(64, false, None);
+        app.play(63, true, None);
+        assert_eq!(chord(&app), "C minor");
+        // One after another, no triad is ever held.
+        for key in [60, 63, 67] {
+            app.play(key, false, None);
+        }
+        for key in [60, 64, 67] {
+            app.play(key, true, None);
+            assert_ne!(chord(&app), "C major");
+            app.play(key, false, None);
+        }
+
+        // The same notes selected in the open piano roll, together and then one after another.
+        for (start, key) in [(0, 60), (0, 64), (0, 67), (96, 60), (120, 64), (144, 67)] {
+            app.exec("note.add", json!({"start": start, "key": key, "len": 24}));
+        }
+        app.session.view.piano_roll = true;
+        app.piano.selected = vec![0, 1, 2];
+        assert_eq!(chord(&app), "C major");
+        app.piano.selected = vec![3, 4, 5];
+        assert_ne!(chord(&app), "C major");
+        app.session.view.piano_roll = false;
+        app.piano.selected = vec![0, 1, 2];
+        assert_ne!(chord(&app), "C major", "only while the roll is open on them");
     }
 
     #[test]

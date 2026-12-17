@@ -13,7 +13,7 @@
 //! it); the tools that take numbers open the dialog in [`crate::pianotools`].
 
 use egui::{Align2, Color32, Key, KeyboardShortcut, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
-use loopcraft_engine::pianoroll::{CHORDS, KEY_HEIGHTS, SCALES, STAMP_RUN, in_scale, nearest_in_scale, stamped};
+use loopcraft_engine::pianoroll::{CHORDS, KEY_HEIGHTS, SCALES, STAMP_RUN, chord_sounding, in_scale, nearest_in_scale, stamped};
 use loopcraft_engine::{Held, gridkeys, prefs};
 use loopcraft_project::{MAX_TICK, Note, Project, STEP};
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ const VEL_H: f32 = 64.0;
 const EDGE: f32 = 5.0;
 const WHITE_KEY: Color32 = Color32::from_rgb(214, 220, 224);
 const BLACK_KEY: Color32 = Color32::from_rgb(40, 48, 54);
-pub(crate) const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+pub(crate) use loopcraft_engine::pianoroll::NOTE_NAMES;
 /// The most notes the paint tool lays down in one frame, however far the pointer jumped.
 const PAINT_BURST: usize = 64;
 /// How far a press of the View menu's key-height entries goes.
@@ -236,6 +236,17 @@ impl LoopcraftApp {
     /// Where the piano roll stands now, to tell whether what was said still holds.
     fn said_of(&self) -> Said {
         (self.session.revision, self.session.pattern, self.session.channel)
+    }
+
+    /// The chord the piano roll's selection sounds together, while the roll is open on its notes.
+    pub(crate) fn selection_chord(&self) -> Option<String> {
+        let (channel, pattern) = (self.session.channel, self.session.pattern);
+        if !self.session.view.piano_roll || self.piano.selected_in != (channel, pattern) {
+            return None;
+        }
+        let id = self.session.project.channels.get(channel)?.id;
+        let notes = self.session.project.patterns.get(pattern)?.notes.get(&id)?;
+        chord_sounding(notes, &self.piano.selected)
     }
 
     /// Lets go of what the grid's last key said once the project, the pattern or the channel has

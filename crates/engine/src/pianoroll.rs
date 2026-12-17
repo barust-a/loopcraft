@@ -220,6 +220,32 @@ pub fn in_scale(key: u8, root: u8, tones: &[u8]) -> bool {
     tones.contains(&((key % 12 + 12 - root % 12) % 12))
 }
 
+/// The twelve pitch classes from C, as the keyboard names them.
+pub const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/// The [`CHORDS`] kinds [`chord_name`] recognises.
+const NAMED: &[&str] = &["major", "minor"];
+
+/// The chord `keys` sound together, as "C major": their pitch classes, in any octave, inversion or
+/// doubling, are exactly the tones of a major or minor triad. `None` for anything else.
+pub fn chord_name(keys: impl IntoIterator<Item = u8>) -> Option<String> {
+    let classes: BTreeSet<u8> = keys.into_iter().map(|k| k % 12).collect();
+    let (kind, root) = CHORDS.iter().filter(|c| NAMED.contains(&c.0)).find_map(|(kind, tones)| {
+        let root = classes.iter().copied().find(|root| tones.iter().all(|t| classes.contains(&((root + t) % 12))))?;
+        (classes.len() == tones.len() + 1).then_some((kind, root))
+    })?;
+    Some(format!("{} {kind}", NOTE_NAMES[usize::from(root)]))
+}
+
+/// The chord ([`chord_name`]) the picked `indexes` of `notes` sound together: `None` unless every
+/// one of them sounds at one moment, so notes that follow one another name no chord.
+pub fn chord_sounding(notes: &[Note], indexes: &[usize]) -> Option<String> {
+    let picked: Vec<&Note> = indexes.iter().filter_map(|i| notes.get(*i)).collect();
+    let from = picked.iter().map(|n| i64::from(n.start)).max()?;
+    let to = picked.iter().map(|n| end(n)).min()?;
+    if from < to { chord_name(picked.iter().map(|n| n.key)) } else { None }
+}
+
 const MAX_TICK: i64 = loopcraft_project::MAX_TICK as i64;
 /// The coarsest grid or offset a tool takes: 64 quarter notes.
 const MAX_GRID: f64 = 96.0 * 64.0;
@@ -1095,6 +1121,34 @@ mod tests {
         // 125 + 4 and 125 + 7 both clamp to 127: one note.
         assert_eq!(run(&mut s, "note.chord", json!({"kind": "major", "indexes": [1]}))["indexes"], json!([5]));
         assert_eq!(notes(&s)[5], (48, 24, 127));
+    }
+
+    #[test]
+    fn chord_name_knows_major_and_minor_triads_in_any_voicing() {
+        assert_eq!(chord_name([60, 64, 67]).as_deref(), Some("C major"));
+        assert_eq!(chord_name([60, 63, 67]).as_deref(), Some("C minor"));
+        // Inverted and doubled, still the same triad.
+        assert_eq!(chord_name([64, 67, 72, 84]).as_deref(), Some("C major"));
+        assert_eq!(chord_name([69, 72, 76]).as_deref(), Some("A minor"));
+        assert_eq!(chord_name([66, 70, 73]).as_deref(), Some("F# major"));
+        for keys in [&[][..], &[60], &[60, 67], &[60, 64, 67, 70], &[60, 63, 66], &[60, 62, 67]] {
+            assert_eq!(chord_name(keys.iter().copied()), None, "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn chord_sounding_needs_the_notes_to_overlap() {
+        let together = [
+            Note { start: 0, len: 96, key: 60, ..Note::default() },
+            Note { start: 24, len: 96, key: 64, ..Note::default() },
+            Note { start: 48, len: 96, key: 67, ..Note::default() },
+        ];
+        assert_eq!(chord_sounding(&together, &[0, 1, 2]).as_deref(), Some("C major"));
+        // One after another, they never sound as a triad; nor does a selection past the notes.
+        let apart = together.clone().map(|n| Note { len: 24, ..n });
+        assert_eq!(chord_sounding(&apart, &[0, 1, 2]), None);
+        assert_eq!(chord_sounding(&together, &[]), None);
+        assert_eq!(chord_sounding(&together, &[0, 1, 9]), None);
     }
 
     #[test]
