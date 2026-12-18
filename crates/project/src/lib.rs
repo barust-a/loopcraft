@@ -20,7 +20,7 @@ pub use curve::{AutoPoint, AutomationClip, CurveMode, DEFAULT_STEPS, LFO_BEAT_RA
 pub use hosted::{Format, Hosted};
 pub use plugins::{
     ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
-    freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
+    freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, piano, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
 pub use sanitise::{
@@ -741,6 +741,14 @@ impl Default for Track {
     }
 }
 
+/// Whether a playlist track sounds with its arrangement's mute, group and solo settings.
+pub fn track_audible(tracks: &[Track], groups: &[TrackGroup], index: usize) -> bool {
+    let Some(track) = tracks.get(index) else { return true };
+    !track.muted
+        && (!groups.iter().any(|g| track.group != 0 && g.id == track.group && g.muted)
+            || (track.soloed && tracks.iter().enumerate().all(|(i, t)| i == index || t.muted)))
+}
+
 /// Playlist tracks that go together, one after another: the playlist draws a header row above
 /// them that folds them away, and muting the group silences them all.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -991,6 +999,10 @@ pub struct Project {
     pub arrangement: usize,
     /// The line a jump in song playback waits for: a jump marker's, and one asked for while the song plays.
     pub jumps: perform::Quantize,
+    /// A pattern clip that starts inside a note plays what is left of it from the clip's start;
+    /// off, only the notes that start inside the clip sound. Left out of the file when off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub play_cut_notes: bool,
 }
 
 /// The note values a beat can be: whole, half, quarter, eighth, sixteenth, thirty-second.
@@ -1025,6 +1037,7 @@ impl Default for Project {
             arrangements: vec![Arrangement { name: "Arrangement 1".into(), ..Arrangement::default() }],
             arrangement: 0,
             jumps: perform::Quantize::None,
+            play_cut_notes: false,
         };
         for (i, (name, kind)) in [("Kick", 0.0), ("Clap", 2.0), ("Hat", 3.0), ("Snare", 1.0)].into_iter().enumerate() {
             let mut plugin = Plugin::new(PluginKind::DrumSynth);
@@ -1118,12 +1131,7 @@ impl Project {
     /// soloed and its solo still holds (every other track muted). A track the project does not
     /// have mutes nothing (a clip on it plays).
     pub fn track_audible(&self, track: usize) -> bool {
-        if self.tracks.get(track).is_some_and(|t| t.muted) {
-            return false;
-        }
-        // (Every other track is looked at only for a soloed track of a muted group.)
-        let soloed = || self.tracks.get(track).is_some_and(|t| t.soloed) && self.tracks.iter().enumerate().all(|(i, t)| i == track || t.muted);
-        !self.group_of(track).is_some_and(|g| g.muted) || soloed()
+        track_audible(&self.tracks, &self.track_groups, track)
     }
 
     /// Makes arrangement `i` the current one: the playlist leaves what it holds with the one it

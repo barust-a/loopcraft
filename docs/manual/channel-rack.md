@@ -65,6 +65,9 @@ The Patterns menu also has:
 
 - **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>): selects the first pattern without notes,
   or makes one.
+- **Find next empty** (<kbd>F4</kbd>): selects the next pattern without notes after the selected
+  one, or makes one, and asks for its name. <kbd>Ctrl</kbd>+<kbd>F4</kbd> does the same without
+  asking.
 - **Delete unused**: removes every pattern that has no notes and no playlist clip.
 
 Playlist clips follow their pattern when patterns move or go, and all of this can be undone.
@@ -144,13 +147,12 @@ current pattern into its piano roll and switches **Arp** off so the notes play o
 settings (Length, Transpose, Echoes) still apply to the written notes, and a pattern that follows
 its notes keeps its length. When the written notes could not play as the arpeggio did, nothing
 changes and the message says why: a key range that leaves out part of the chord or all of it, a
-layer under or over the channel, an automation clip in the song that drives the channel's
-settings, more echoes than one note makes, swing that would move an off-beat step, an arpeggio
+layer under or over the channel, more echoes than one note makes, swing that would move an off-beat step, an arpeggio
 that plays past the pattern's loop, across the edge of a playlist clip of it or across the song's
 loop or end, notes of the channel in other patterns that would play differently without the
-arpeggiator, or a tempo automation clip in a song that plays the pattern. Muted automation clips
-don't count. One undo brings back the chords and
-the arpeggiator.
+arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
+The check covers every arrangement, including the first pass into a song loop and each repeat.
+One undo brings back the chords and the arpeggiator.
 
 ## Layers
 
