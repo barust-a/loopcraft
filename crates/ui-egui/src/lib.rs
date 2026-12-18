@@ -1998,7 +1998,7 @@ impl LoopcraftApp {
                     egui::Event::Key { key, physical_key, pressed, repeat, modifiers } => {
                         // As `consume_shortcut` matches a shortcut.
                         match steps.iter().find(|(s, _)| *pressed && *key == s.logical_key && modifiers.matches_logically(s.modifiers)) {
-                            Some((_, id)) => Some(Typed::Step(*id)),
+                            Some((_, id)) => Some(Typed::Step(id)),
                             // A key let go with a modifier down still ends its note (a held key is let go after Shift+F8).
                             None if piano && !repeat && (!*pressed || !modifiers.any()) => Some(Typed::Note(typing_note(*key, *physical_key)?, *pressed)),
                             None => None,
