@@ -58,7 +58,11 @@ pub(crate) const TOOLS: &[Tool] = &[
         id: "quantize",
         label: "Quantize",
         command: "note.quantize",
-        fields: &[GRID, ("strength", "Strength", Input::Number(0.0, 1.0, 1.0, 0.05)), ("ends", "Ends too", Input::Switch)],
+        fields: &[
+            GRID,
+            ("strength", "Strength", Input::Number(0.0, 1.0, 1.0, 0.05)),
+            ("lengths", "Lengths", Input::Choice(&["keep-length", "keep-end", "snap-length", "snap-end"])),
+        ],
     },
     Tool { id: "staccato", label: "Staccato", command: "note.staccato", fields: &[("factor", "Length", Input::Number(0.0, 1.0, 0.5, 0.05))] },
     Tool {
@@ -73,7 +77,12 @@ pub(crate) const TOOLS: &[Tool] = &[
         command: "note.strum",
         fields: &[("amount", "Ticks apart", Input::Number(-TIMING, TIMING, 6.0, 1.0)), ("alternate", "Alternate", Input::Switch)],
     },
-    Tool { id: "chop", label: "Chop", command: "note.chop", fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05))] },
+    Tool {
+        id: "chop",
+        label: "Chop",
+        command: "note.chop",
+        fields: &[GRID, ("gate", "Gate", Input::Number(0.0, 1.0, 1.0, 0.05)), ("align", "Align to", Input::Choice(&["note", "score"]))],
+    },
     Tool {
         id: "claw",
         label: "Claw machine",
