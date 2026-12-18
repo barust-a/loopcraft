@@ -130,6 +130,12 @@ pub trait MidiInputHost {
     /// What arrived on the open ports since the last call, in order, each with the name of the
     /// port it came in on.
     fn poll(&mut self) -> Vec<(Arc<str>, MidiEvent)>;
+
+    /// Keyboard edges observed by the window system during the last poll's batch, each with
+    /// the number of MIDI messages that arrived before it. egui supplies the actual bindings.
+    fn take_key_positions(&mut self) -> Vec<(egui::Key, bool, usize)> {
+        Vec::new()
+    }
 }
 
 /// The system's MIDI output ports, supplied by hosts that have them.

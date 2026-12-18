@@ -36,6 +36,7 @@ log = { workspace = true }
 # MIDI ports. The library has no FreeBSD backend, so that build goes without them.
 [target.'cfg(not(target_os = "freebsd"))'.dependencies]
 midir = { workspace = true }
+winit = { version = "0.30", default-features = false }
 
 # The system's contrast theme, text size and animation effects (UI.ViewManagement), which
 # interface scale, high contrast and reduce motion follow. Already in the tree through midir.

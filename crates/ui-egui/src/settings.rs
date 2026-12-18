@@ -166,6 +166,10 @@ impl State {
         self.midi.as_mut().map(|host| host.poll()).unwrap_or_default()
     }
 
+    pub fn take_key_positions(&mut self) -> Vec<(egui::Key, bool, usize)> {
+        self.midi.as_mut().map(|host| host.take_key_positions()).unwrap_or_default()
+    }
+
     /// Sends one message to the MIDI output port, where there is one.
     pub fn midi_send(&mut self, message: &[u8]) {
         if let Some(host) = self.midi_out.as_mut() {

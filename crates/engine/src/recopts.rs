@@ -71,7 +71,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("record.back", "Step edit: step back", "", "Slash", "grid? (ticks; a step when omitted)", |s, p| {
         let back = s.live.step.saturating_sub(step_grid(p));
         // Only a step that goes back marks the cell for correction: at the start it stays as it is.
-        if s.record.step_edit && s.live.held == 0 && back < s.live.step {
+        if stopped_step_edit(s) && s.live.held == 0 && back < s.live.step {
             s.live.step = back;
             s.live.revisit = s.project.channels.get(s.channel).map(|c| (s.pattern, c.id));
         }
@@ -429,9 +429,13 @@ fn committed(s: &Session, before: &Arc<Project>) -> u64 {
     s.revision + u64::from(!unchanged)
 }
 
+fn stopped_step_edit(s: &Session) -> bool {
+    s.record.step_edit && !s.with_renderer(|r| r.playing)
+}
+
 /// Step edit: a rest moves the cursor on, or with keys down lengthens the chord they wrote.
 fn rest(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.record.step_edit {
+    if stopped_step_edit(s) {
         let (grid, step) = (step_grid(p), s.live.step);
         match s.live.stepped.take().filter(|_| s.live.held > 0) {
             Some(chord) => {
@@ -467,21 +471,25 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
 /// stepped back to it). Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
-    core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
     let channel = index(p, "channel", s.channel)?;
+    let id = s.project.channels.get(channel).map(|c| c.id);
+    if on && id.is_none() {
+        return Err(missing("channel", channel));
+    }
+    core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
     let key = num(p, "key").unwrap_or(f64::from(ROOT_KEY)).clamp(0.0, 127.0) as u8;
-    if let (Some(id), Some(at)) = (s.project.channels.get(channel).map(|c| c.id), num(p, "seconds").filter(|at| at.is_finite())) {
+    if let (Some(id), Some(at)) = (id, num(p, "seconds").filter(|at| at.is_finite())) {
         s.live.log(Played { channel: id, key, vel: num(p, "vel").map(|v| (v as f32).clamp(0.0, 1.0)), at, secs: None }, on);
     }
     if !on {
         s.live.release_key();
-    } else {
+    } else if let Some(id) = id {
         s.live.held = s.live.held.saturating_add(1);
         // A key down is input to the take, whenever (or whether) its note is written: the armed
         // channel no longer stands in for a silent pass.
-        if let (Some(pass), Some(ch)) = (&mut s.live.pass, s.project.channels.get(channel)) {
+        if let Some(pass) = &mut s.live.pass {
             pass.channel = None;
-            pass.played.insert(ch.id);
+            pass.played.insert(id);
         }
         let playing = s.with_renderer(|r| {
             r.go();
@@ -489,7 +497,6 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         });
         if s.record.step_edit && !playing {
             let (step, before) = (s.live.step, s.project.clone());
-            let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
             // A later key of a chord joins it where it was written: in the pattern and on the
             // channel it plays on, while nothing else was edited.
             let joined = s.live.stepped.take().filter(|chord| chord.revision == s.revision && (chord.pattern, chord.channel) == (s.pattern, id));
@@ -1429,9 +1436,12 @@ mod tests {
 
         // Not while the song plays.
         run(&mut s, "transport.play", json!({}));
+        assert_eq!(run(&mut s, "record.back", json!({}))["step"], 432);
+        assert_eq!(run(&mut s, "record.rest", json!({}))["step"], 432);
         key(&mut s, 74, true);
         key(&mut s, 74, false);
         run(&mut s, "transport.stop", json!({}));
+        assert!(s.live.revisit.is_none());
         assert_eq!((notes(&s).len(), s.live.step), (4, 432));
         assert_eq!(run(&mut s, "record.rest", json!({}))["step"], 432 + STEP);
     }
@@ -1573,6 +1583,18 @@ mod tests {
         assert_eq!(step(&mut s, "record.rest"), near);
         assert_eq!(key(&mut s, 70, false), MAX_TICK);
         assert_eq!(notes(&s).last(), Some(&(near, 70, 48)));
+    }
+
+    #[test]
+    fn step_edit_rejects_a_missing_channel_without_holding_its_key() {
+        let mut s = Session::default();
+        run(&mut s, "options.stepEdit", json!({"on": true}));
+        let missing = s.project.channels.len();
+        assert!(s.execute("record.key", &json!({"channel": missing})).is_err());
+        run(&mut s, "record.key", json!({"key": 64}));
+        assert_eq!(run(&mut s, "record.key", json!({"key": 64, "on": false}))["step"], STEP);
+        assert_eq!(notes(&s), [(0, 64, STEP)]);
+        assert_eq!(run(&mut s, "record.back", json!({}))["step"], 0);
     }
 
     #[test]

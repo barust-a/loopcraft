@@ -17,11 +17,17 @@ use loopcraft_ui_egui::midi::MidiInputHost;
 #[cfg(not(target_os = "freebsd"))]
 use midir::{Ignore, MidiInput, MidiInputConnection};
 
+enum Arrival {
+    Midi(Arc<str>, MidiEvent),
+    Key(egui::Key, bool),
+}
+
 struct MidiInbox {
     /// Woken when something arrives: the window may be idle.
     ctx: egui::Context,
-    tx: Sender<(Arc<str>, MidiEvent)>,
-    rx: Receiver<(Arc<str>, MidiEvent)>,
+    tx: Sender<Arrival>,
+    rx: Receiver<Arrival>,
+    key_positions: Vec<(egui::Key, bool, usize)>,
 }
 
 #[cfg(not(target_os = "freebsd"))]
@@ -43,7 +49,7 @@ fn client() -> Result<MidiInput, String> {
 impl MidiInbox {
     fn new(ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { ctx, tx, rx }
+        Self { ctx, tx, rx, key_positions: Vec::new() }
     }
 
     /// Build the callback registered with midir. Each port owns its wake throttle and name.
@@ -62,21 +68,31 @@ impl MidiInbox {
                 _ => true,
             };
             // The receiver is gone once the app is closing: nothing left to do with it.
-            if tx.send((port_name.clone(), event)).is_ok() && wake {
+            if tx.send(Arrival::Midi(port_name.clone(), event)).is_ok() && wake {
                 ctx.request_repaint();
             }
         }
     }
 
     fn poll(&mut self) -> Vec<(Arc<str>, MidiEvent)> {
-        self.rx.try_iter().collect()
+        self.key_positions.clear();
+        let mut midi = Vec::new();
+        for arrival in self.rx.try_iter() {
+            match arrival {
+                Arrival::Midi(port, message) => midi.push((port, message)),
+                Arrival::Key(key, pressed) => self.key_positions.push((key, pressed, midi.len())),
+            }
+        }
+        midi
     }
 }
 
 #[cfg(not(target_os = "freebsd"))]
 impl MidirIn {
-    pub fn new(ctx: egui::Context) -> Self {
-        MidirIn { inbox: MidiInbox::new(ctx), open: Vec::new() }
+    pub fn new(ctx: egui::Context, window: winit::window::WindowId, keys: &WindowKeys) -> Self {
+        let inbox = MidiInbox::new(ctx);
+        keys.0.replace(Some((window, inbox.tx.clone())));
+        MidirIn { inbox, open: Vec::new() }
     }
 }
 
@@ -104,6 +120,98 @@ impl MidiInputHost for MidirIn {
     fn poll(&mut self) -> Vec<(Arc<str>, MidiEvent)> {
         self.inbox.poll()
     }
+
+    fn take_key_positions(&mut self) -> Vec<(egui::Key, bool, usize)> {
+        std::mem::take(&mut self.inbox.key_positions)
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub use window_keys::WindowKeys;
+
+#[cfg(not(target_os = "freebsd"))]
+mod window_keys {
+    use super::Arrival;
+    use std::{cell::RefCell, rc::Rc, sync::mpsc::Sender};
+    use winit::{
+        application::ApplicationHandler,
+        event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
+        event_loop::{ActiveEventLoop, EventLoop},
+        keyboard::{Key, PhysicalKey},
+        platform::run_on_demand::EventLoopExtRunOnDemand,
+        window::WindowId,
+    };
+
+    type KeySender = (WindowId, Sender<Arrival>);
+
+    /// Observe the root window's keyboard edges before eframe batches them for egui.
+    /// MIDI and keyboard producers enqueue into the same receiver, without comparing clocks.
+    #[derive(Clone, Default)]
+    pub struct WindowKeys(pub(super) Rc<RefCell<Option<KeySender>>>);
+
+    impl WindowKeys {
+        pub fn run(self, title: &str, options: eframe::NativeOptions, create: eframe::AppCreator<'_>) -> eframe::Result {
+            let mut events = EventLoop::with_user_event().build()?;
+            let app = eframe::create_native(title, options, create, &events);
+            events.run_app_on_demand(&mut OrderedWindow { app, keys: self })?;
+            Ok(())
+        }
+    }
+
+    struct OrderedWindow<'a> {
+        app: eframe::EframeWinitApplication<'a>,
+        keys: WindowKeys,
+    }
+
+    impl ApplicationHandler<eframe::UserEvent> for OrderedWindow<'_> {
+        fn window_event(&mut self, events: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+            if let WindowEvent::KeyboardInput { event: edge, is_synthetic, .. } = &event
+                && !(*is_synthetic && edge.state.is_pressed())
+                && let Some((root, tx)) = self.keys.0.borrow().as_ref()
+                && *root == window
+            {
+                // egui uses the logical key with a physical fallback for non-Latin layouts.
+                let logical = match &edge.logical_key {
+                    Key::Character(text) => egui::Key::from_name(text),
+                    Key::Named(name) => egui::Key::from_name(&format!("{name:?}")),
+                    _ => None,
+                };
+                let key = logical.or_else(|| match edge.physical_key {
+                    PhysicalKey::Code(code) => egui::Key::from_name(&format!("{code:?}")),
+                    _ => None,
+                });
+                if let Some(key) = key {
+                    let _ = tx.send(Arrival::Key(key, edge.state.is_pressed()));
+                }
+            }
+            self.app.window_event(events, window, event);
+        }
+
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            self.app.resumed(events);
+        }
+        fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+            self.app.new_events(events, cause);
+        }
+        fn user_event(&mut self, events: &ActiveEventLoop, event: eframe::UserEvent) {
+            self.app.user_event(events, event);
+        }
+        fn device_event(&mut self, events: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
+            self.app.device_event(events, device, event);
+        }
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            self.app.about_to_wait(events);
+        }
+        fn suspended(&mut self, events: &ActiveEventLoop) {
+            self.app.suspended(events);
+        }
+        fn exiting(&mut self, events: &ActiveEventLoop) {
+            self.app.exiting(events);
+        }
+        fn memory_warning(&mut self, events: &ActiveEventLoop) {
+            self.app.memory_warning(events);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +231,7 @@ mod tests {
         // These are the closures passed to midir, driven with complete port messages instead
         // of opening a platform device. Poll the same queue used by the native host.
         keys_in(100, &[0x92, 60, 100], &mut ());
+        input.tx.send(Arrival::Key(egui::Key::Slash, true)).unwrap();
         pads_in(110, &[0xA5, 42, 64], &mut ());
         keys_in(120, &[0xD2, 32], &mut ());
         keys_in(130, &[0xE2, 0x23, 0x41], &mut ());
@@ -139,6 +248,8 @@ mod tests {
                 (keyboard, MidiEvent::Note(MidiNote { channel: 2, key: 60, vel: 0 })),
             ]
         );
+        assert_eq!(input.key_positions, [(egui::Key::Slash, true, 1)]);
         assert!(input.poll().is_empty());
+        assert!(input.key_positions.is_empty());
     }
 }

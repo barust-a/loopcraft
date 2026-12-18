@@ -1887,12 +1887,18 @@ impl LoopcraftApp {
         }
     }
 
+    #[cfg(test)]
+    fn midi_input(&mut self) {
+        let events = self.settings.midi_events();
+        self.dispatch_midi(events);
+    }
+
     /// Notes from the MIDI inputs play and record as the typing keyboard's do, at their own
     /// velocity through their port's curve (Settings ▸ MIDI), whether or not the typing keyboard
     /// is on. The sustain pedal holds keys let go, the pitch wheel bends the selected channel and
     /// key pressure goes to its hosted instrument. Controllers move what they are linked to (a
     /// linked wheel or pedal then neither bends nor holds); an external clock moves the transport.
-    fn midi_input(&mut self) {
+    fn dispatch_midi(&mut self, events: impl IntoIterator<Item = (Arc<str>, midi::MidiEvent)>) {
         // The wheel bends the selected channel: one bent before goes back to its middle.
         if let Some((old, _)) = self.bent.filter(|(old, _)| *old != self.session.channel) {
             self.bent = None;
@@ -1902,7 +1908,7 @@ impl LoopcraftApp {
         // the renderer from the MIDI thread when that is too loose.
         let (mut moved, mut pressed, mut bend) = (Vec::<(midi::MidiControl, usize)>::new(), Vec::<(Option<u8>, f32)>::new(), None);
         let mut routing = None;
-        for (port, event) in self.settings.midi_events() {
+        for (port, event) in events {
             match event {
                 midi::MidiEvent::Note(note) if perform::midi(self, note) => {}
                 midi::MidiEvent::Note(note) => {
@@ -1958,14 +1964,19 @@ impl LoopcraftApp {
     /// takes the computer keyboard whole.
     fn keyboards(&mut self, ctx: &egui::Context) {
         self.forget_said();
-        // shortcut: MIDI and the computer keyboard come with no common clock, so within a frame the
-        // MIDI notes go first (a key struck with a rest lengthens, one let go ends before it); time
-        // both sources' events at arrival if step entry needs them interleaved exactly.
-        self.midi_input();
-        if !settings::capture(self, ctx) {
+        let midi = self.settings.midi_events();
+        let positions = self.settings.take_key_positions();
+        let mut pending = midi.into_iter();
+        let leading = positions.first().filter(|_| self.session.record.step_edit).map_or(pending.len(), |pos| pos.2);
+        self.dispatch_midi(pending.by_ref().take(leading));
+        if settings::capture(self, ctx) {
+            if pending.len() > 0 {
+                self.dispatch_midi(pending);
+            }
+        } else {
             self.shortcuts(ctx);
             // Before the focus keys (F6, F10, Alt+letter): a step key bound to one of those is the step's.
-            self.typing_keyboard(ctx);
+            self.typing_keyboard(ctx, pending, leading, &positions);
             focus::keys(self, ctx);
         }
     }
@@ -1975,7 +1986,13 @@ impl LoopcraftApp {
     /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape.
     /// In step edit the rest and step-back keys run here too, in the order they come with the
     /// notes: a key let go before a rest ends its note first, a key struck before one is lengthened.
-    fn typing_keyboard(&mut self, ctx: &egui::Context) {
+    fn typing_keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        mut pending: std::vec::IntoIter<(Arc<str>, midi::MidiEvent)>,
+        mut dispatched: usize,
+        mut positions: &[(egui::Key, bool, usize)],
+    ) {
         enum Typed {
             Note(u8, bool),
             Step(&'static str),
@@ -1991,18 +2008,19 @@ impl LoopcraftApp {
                 _ => None,
             })
             .collect();
-        let events: Vec<Typed> = ctx.input(|i| {
+        let events: Vec<_> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key { key, physical_key, pressed, repeat, modifiers } => {
                         // As `consume_shortcut` matches a shortcut.
-                        match steps.iter().find(|(s, _)| *pressed && *key == s.logical_key && modifiers.matches_logically(s.modifiers)) {
-                            Some((_, id)) => Some(Typed::Step(id)),
+                        let action = match steps.iter().find(|(s, _)| *pressed && *key == s.logical_key && modifiers.matches_logically(s.modifiers)) {
+                            Some((_, id)) => Typed::Step(id),
                             // A key let go with a modifier down still ends its note (a held key is let go after Shift+F8).
-                            None if piano && !repeat && (!*pressed || !modifiers.any()) => Some(Typed::Note(typing_note(*key, *physical_key)?, *pressed)),
-                            None => None,
-                        }
+                            None if piano && !repeat && (!*pressed || !modifiers.any()) => Typed::Note(typing_note(*key, *physical_key)?, *pressed),
+                            None => return None,
+                        };
+                        Some((*key, *pressed, action))
                     }
                     _ => None,
                 })
@@ -2011,11 +2029,30 @@ impl LoopcraftApp {
         for (shortcut, _) in &steps {
             ctx.input_mut(|i| i.consume_shortcut(shortcut));
         }
-        for event in events {
+        for (key, down, event) in events {
+            // Focus and clipboard handling can consume native edges. Synthetic keys come
+            // after the batch from the window system.
+            if pending.len() > 0 {
+                let count = match positions.iter().position(|&(k, pressed, _)| (k, pressed) == (key, down)) {
+                    Some(i) => {
+                        let count = positions[i].2.saturating_sub(dispatched);
+                        positions = &positions[i + 1..];
+                        count
+                    }
+                    None => pending.len(),
+                };
+                if count > 0 {
+                    self.dispatch_midi(pending.by_ref().take(count));
+                    dispatched += count;
+                }
+            }
             match event {
                 Typed::Note(offset, pressed) => self.play(loopcraft_project::ROOT_KEY + offset, pressed, None),
                 Typed::Step(id) => self.invoke(id),
             }
+        }
+        if pending.len() > 0 {
+            self.dispatch_midi(pending);
         }
     }
 
@@ -3812,10 +3849,11 @@ mod tests {
     }
 
     #[test]
-    fn step_entry_ends_a_key_let_go_with_a_modifier_and_takes_midi_notes_before_step_keys() {
+    fn step_entry_ends_a_key_let_go_with_a_modifier_and_orders_midi_with_step_keys() {
         use egui::{Event, Key as K, Modifiers as M};
-        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let input = Queued(queued.clone());
+        let input = Queued::default();
+        let queued = input.messages.clone();
+        let positions = input.positions.clone();
         let mut h = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1200.0, 800.0))
             .build_eframe(move |_| LoopcraftApp::new(Session::default()).with_midi_input(Box::new(input)));
@@ -3841,14 +3879,39 @@ mod tests {
 
         // A MIDI key struck in the frame of a rest is lengthened by it; let go in the frame of one, it ends first.
         queued.borrow_mut().push(vec![0x90, 62, 100]);
+        positions.borrow_mut().push((K::Period, true, 1));
         h.event(key(K::Period, true, M::NONE));
         h.event(key(K::Period, false, M::NONE));
         h.run_steps(1);
         queued.borrow_mut().push(vec![0x80, 62, 0]);
+        positions.borrow_mut().push((K::Period, true, 1));
         h.event(key(K::Period, true, M::NONE));
         h.event(key(K::Period, false, M::NONE));
         h.run_steps(1);
         assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * BEAT), (2 * BEAT, 62, 2 * BEAT)], 5 * BEAT));
+
+        // The rest just skipped beat four. Slash before a MIDI strike in the same frame fills it.
+        positions.borrow_mut().push((K::Slash, true, 0));
+        h.event(key(K::Slash, true, M::NONE));
+        h.event(key(K::Slash, false, M::NONE));
+        queued.borrow_mut().push(vec![0x90, 65, 100]);
+        h.run_steps(1);
+        assert_eq!(notes(h.state()).last(), Some(&(4 * BEAT, 65, BEAT)));
+        assert_eq!(h.state().session.live.step, 4 * BEAT);
+        queued.borrow_mut().push(vec![0x80, 65, 0]);
+        h.run_steps(1);
+        assert_eq!(h.state().session.live.step, 5 * BEAT);
+
+        // Two presses in one frame: the first leaves a rest and the second lengthens the note.
+        positions.borrow_mut().extend([(K::Period, true, 0), (K::Period, false, 0), (K::Period, true, 1)]);
+        h.event(key(K::Period, true, M::NONE));
+        h.event(key(K::Period, false, M::NONE));
+        h.event(key(K::Period, true, M::NONE));
+        h.event(key(K::Period, false, M::NONE));
+        queued.borrow_mut().extend([vec![0x90, 67, 100], vec![0x80, 67, 0]]);
+        h.run_steps(1);
+        assert_eq!(notes(h.state()).last(), Some(&(6 * BEAT, 67, 2 * BEAT)));
+        assert_eq!(h.state().session.live.step, 8 * BEAT);
     }
 
     #[test]
@@ -4507,9 +4570,17 @@ mod tests {
     }
 
     /// A MIDI input that hands over everything the test queued in one poll, sync messages too.
-    struct Queued(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+    #[derive(Default)]
+    struct Queued {
+        messages: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+        positions: std::rc::Rc<std::cell::RefCell<Vec<(egui::Key, bool, usize)>>>,
+    }
 
     impl midi::MidiInputHost for Queued {
+        fn take_key_positions(&mut self) -> Vec<(egui::Key, bool, usize)> {
+            self.positions.take()
+        }
+
         fn ports(&self) -> Vec<String> {
             vec!["In".into()]
         }
@@ -4519,15 +4590,16 @@ mod tests {
         }
 
         fn poll(&mut self) -> Vec<(Arc<str>, midi::MidiEvent)> {
-            self.0.borrow_mut().drain(..).filter_map(|m| Some((Arc::from("In"), midi::MidiEvent::parse_at(&m, 0)?))).collect()
+            self.messages.borrow_mut().drain(..).filter_map(|m| Some((Arc::from("In"), midi::MidiEvent::parse_at(&m, 0)?))).collect()
         }
     }
 
     #[test]
     fn a_note_in_the_poll_that_starts_the_song_is_recorded() {
-        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let input = Queued::default();
+        let queued = input.messages.clone();
         let (app, _) = app("clock-continue");
-        let mut app = app.with_midi_input(Box::new(Queued(queued.clone())));
+        let mut app = app.with_midi_input(Box::new(input));
         let bar = app.session.project.bar_ticks();
         app.exec("pattern.length", json!({"bars": 1}));
         app.exec("transport.mode", json!({"mode": "song"}));

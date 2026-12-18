@@ -236,7 +236,15 @@ fn main() -> eframe::Result {
     if let Some(root) = launch.profile.root() {
         options.persistence_path = Some(root.join("egui-state"));
     }
-    eframe::run_native(
+    #[cfg(not(target_os = "freebsd"))]
+    let keys = midi_in::WindowKeys::default();
+    #[cfg(not(target_os = "freebsd"))]
+    let arrivals = keys.clone();
+    #[cfg(not(target_os = "freebsd"))]
+    let run_native = |title: &str, options, create: eframe::AppCreator<'_>| keys.run(title, options, create);
+    #[cfg(target_os = "freebsd")]
+    let run_native = eframe::run_native;
+    run_native(
         app_title,
         options,
         Box::new(move |cc| {
@@ -273,7 +281,10 @@ fn main() -> eframe::Result {
             }
             #[cfg(not(target_os = "freebsd"))]
             {
-                app = app.with_midi_input(Box::new(midi_in::MidirIn::new(cc.egui_ctx.clone()))).with_midi_output(Box::new(midi_out::MidirOut::default()));
+                if let Some(window) = cc.winit_window() {
+                    app = app.with_midi_input(Box::new(midi_in::MidirIn::new(cc.egui_ctx.clone(), window.id(), &arrivals)));
+                }
+                app = app.with_midi_output(Box::new(midi_out::MidirOut::default()));
             }
             if chrome {
                 app = app.with_custom_chrome();
