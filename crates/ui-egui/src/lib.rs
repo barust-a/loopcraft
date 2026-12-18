@@ -1988,7 +1988,9 @@ impl LoopcraftApp {
         let midi = self.settings.midi_events();
         let positions = self.settings.take_key_positions();
         let mut pending = midi.into_iter();
-        let leading = positions.first().filter(|_| self.session.record.step_edit).map_or(pending.len(), |pos| pos.2);
+        // Only step entry interleaves the keyboards. In a live take Space must start playback
+        // before the frame's MIDI notes are played.
+        let leading = if self.session.record.step_edit { positions.first().map_or(pending.len(), |pos| pos.2) } else { 0 };
         self.dispatch_midi(pending.by_ref().take(leading));
         if settings::capture(self, ctx) {
             if pending.len() > 0 {
@@ -2053,7 +2055,7 @@ impl LoopcraftApp {
         for (key, down, event) in events {
             // Focus and clipboard handling can consume native edges. Synthetic keys come
             // after the batch from the window system.
-            if pending.len() > 0 {
+            if self.session.record.step_edit && pending.len() > 0 {
                 let count = match positions.iter().position(|&(k, pressed, _)| (k, pressed) == (key, down)) {
                     Some(i) => {
                         let count = positions[i].2.saturating_sub(dispatched);
@@ -4636,6 +4638,26 @@ mod tests {
         fn poll(&mut self) -> Vec<(Arc<str>, midi::MidiEvent)> {
             self.messages.borrow_mut().drain(..).filter_map(|m| Some((Arc::from("In"), midi::MidiEvent::parse_at(&m, 0)?))).collect()
         }
+    }
+
+    #[test]
+    fn space_records_the_first_midi_note_of_an_armed_take() {
+        let input = Queued::default();
+        let queued = input.messages.clone();
+        let positions = input.positions.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(move |_| LoopcraftApp::new(Session::default()).with_midi_input(Box::new(input)));
+        h.state_mut().exec("transport.record", json!({"on": true}));
+        h.run_steps(3);
+
+        positions.borrow_mut().push((egui::Key::Space, true, 0));
+        queued.borrow_mut().push(vec![0x90, 62, 100]);
+        key_frame(&mut h, &[(egui::Key::Space, true)]);
+        advance(h.state_mut(), 12000);
+        queued.borrow_mut().push(vec![0x80, 62, 0]);
+        key_frame(&mut h, &[(egui::Key::Space, false)]);
+        assert_eq!(notes(h.state()), [(0, 62, 2 * STEP)]);
     }
 
     #[test]
