@@ -34,6 +34,29 @@ fn notes(rig: &Rig) -> Vec<(u32, u8, u32)> {
 }
 
 #[test]
+fn step_correction_keeps_delete_on_the_selected_note() {
+    let mut session = bare();
+    session.view.piano_roll = true;
+    session.view.playlist = false;
+    session.view.snap = loopcraft_engine::views::Snap::Beat;
+    let mut rig = rig(session);
+    rig.run("options.stepEdit", json!({"on": true}));
+    for key in ["Z", "X", "C"] {
+        rig.key(key);
+    }
+    rig.click("piano.note1");
+    assert_eq!(rig.app().piano.selected, [1]);
+    for _ in 0..3 {
+        rig.key("Slash");
+    }
+    rig.key("V");
+    assert_eq!(rig.app().piano.selected, [0]);
+    rig.key("Delete");
+    let beat = rig.app().session.project.beat_ticks();
+    assert_eq!(notes(&rig), [(0, 65, beat), (2 * beat, 64, beat)]);
+}
+
+#[test]
 fn a_double_click_does_what_the_hints_promise() {
     let mut session = bare();
     session.execute("mixer.set", &json!({"insert": 1, "volume": 0.3})).unwrap();

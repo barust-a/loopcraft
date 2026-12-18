@@ -1145,8 +1145,16 @@ impl LoopcraftApp {
     /// Runs a command; an error lands in the hint bar instead of interrupting the user.
     pub(crate) fn exec(&mut self, id: &str, params: Value) -> Option<Value> {
         self.notice.clear();
+        let step_selection = (matches!(id, "record.key" | "record.rest") && self.session.record.step_edit && !self.piano.selected.is_empty())
+            .then(|| self.session.project.clone());
         match self.session.execute(id, &params) {
             Ok(v) => {
+                if let Some(before) = step_selection
+                    && !Arc::ptr_eq(&before, &self.session.project)
+                {
+                    let channel = params["channel"].as_u64().map_or(self.session.channel, |i| i as usize);
+                    self.piano.stepped(channel, self.session.pattern, &before, &self.session.project, &v);
+                }
                 // A copy or cut that took something leaves text on the system clipboard, for the
                 // paste that follows to reach us ([`Self::clipboard_keys`]).
                 let cuts = matches!(params["op"].as_str(), Some("copy" | "cut"));
@@ -1635,10 +1643,23 @@ impl LoopcraftApp {
         !if typing { !shortcut.modifiers.command || field_s } else { own }
     }
 
-    /// The step-edit keys, which go in the order they come with the notes typed (see
+    /// Step commands and shortcuts that start or stop playback go in order with the notes typed (see
     /// [`Self::typing_keyboard`]).
     fn steps_in_order(&self, target: &Bound) -> bool {
-        self.session.record.step_edit && matches!(target, Bound::Command("record.rest" | "record.back"))
+        self.session.record.step_edit
+            && matches!(
+                target,
+                Bound::Command(
+                    "record.rest"
+                        | "record.back"
+                        | "transport.toggle"
+                        | "transport.play"
+                        | "transport.stop"
+                        | "transport.record"
+                        | "transport.cancelRecording"
+                        | "tools.recordAudio"
+                )
+            )
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -3795,6 +3816,34 @@ mod tests {
         assert_eq!(app.session.live.step, 3 * BEAT);
     }
 
+    // The harness normally gives each queued event a frame of its own.
+    fn key_frame(h: &mut egui_kittest::Harness<'_, LoopcraftApp>, keys: &[(egui::Key, bool)]) {
+        for &(key, pressed) in keys {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        h.step();
+    }
+
+    #[test]
+    fn step_commands_before_stop_in_one_frame_leave_the_phrase_intact() {
+        use egui::Key as K;
+        for step in [K::Slash, K::Period] {
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| LoopcraftApp::new(Session::default()));
+            h.state_mut().exec("options.stepEdit", json!({"on": true}));
+            h.state_mut().session.view.snap = Snap::Beat;
+            h.run_steps(3);
+            h.key_press(K::Z);
+            h.run_steps(1);
+            h.state_mut().exec("transport.play", json!({}));
+            key_frame(&mut h, &[(step, true), (step, false), (K::Space, true), (K::Space, false)]);
+            assert!(!h.state().session.with_renderer(|r| r.playing));
+            assert_eq!(h.state().session.live.step, BEAT);
+            h.key_press(K::X);
+            h.run_steps(1);
+            assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, BEAT), (BEAT, 62, BEAT)], 2 * BEAT));
+        }
+    }
+
     #[test]
     fn step_keys_and_typed_notes_go_in_the_order_they_come_in_one_frame() {
         use egui::Key as K;
@@ -3803,38 +3852,33 @@ mod tests {
         h.state_mut().session.view.snap = Snap::Beat;
         h.run_steps(3);
         let grid = BEAT;
-        let frame = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, keys: &[(K, bool)]| {
-            for &(key, pressed) in keys {
-                h.event(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE });
-            }
-            h.run_steps(1);
-        };
         // Struck, then a rest: the note is two steps long.
-        frame(&mut h, &[(K::Z, true), (K::Period, true), (K::Period, false)]);
-        frame(&mut h, &[(K::Z, false)]);
+        key_frame(&mut h, &[(K::Z, true), (K::Period, true), (K::Period, false)]);
+        key_frame(&mut h, &[(K::Z, false)]);
         assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * grid)], 2 * grid));
         // Let go, then a rest: the note is one step, and the rest comes after it.
-        frame(&mut h, &[(K::X, true), (K::X, false), (K::Period, true), (K::Period, false)]);
+        key_frame(&mut h, &[(K::X, true), (K::X, false), (K::Period, true), (K::Period, false)]);
         assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * grid), (2 * grid, 62, grid)], 4 * grid));
         // Back, then struck: the step gone back to is filled.
-        frame(&mut h, &[(K::Slash, true), (K::C, true), (K::C, false), (K::Slash, false)]);
+        key_frame(&mut h, &[(K::Slash, true), (K::C, true), (K::C, false), (K::Slash, false)]);
         assert_eq!((notes(h.state()).last(), h.state().session.live.step), (Some(&(3 * grid, 64, grid)), 4 * grid));
 
         // Rebound with a modifier, the step key still wins over the bare key's command (F8, the
         // plugin picker) and over the focus keys (Shift+F6 goes to the previous panel).
         let shifted = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, key: K| {
             let shift = egui::Modifiers::SHIFT;
-            h.event(egui::Event::ModifiersChanged(shift));
-            h.event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: shift });
-            h.event(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: shift });
+            h.input_mut().events.push(egui::Event::ModifiersChanged(shift));
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: shift });
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: shift });
             h.run_steps(1);
-            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
             h.run_steps(3);
         };
         h.state_mut().exec("options.shortcut", json!({"command": "record.back", "shortcut": "Shift+F8"}));
         h.run_steps(1);
         shifted(&mut h, K::F8);
         let (step, picker) = (h.state().session.live.step, h.state().session.view.tools.picker);
+        h.state_mut().exec("options.shortcut", json!({"command": "view.channelRack", "shortcut": ""}));
         h.state_mut().exec("options.shortcut", json!({"command": "record.back", "shortcut": "Shift+F6"}));
         h.run_steps(1);
         shifted(&mut h, K::F6);
@@ -3863,15 +3907,15 @@ mod tests {
         h.run_steps(3);
         let key = |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
         // Z held, Shift+F8 lengthens it, and Z let go before Shift ends it.
-        h.event(key(K::Z, true, M::NONE));
+        h.input_mut().events.push(key(K::Z, true, M::NONE));
         h.run_steps(1);
-        h.event(Event::ModifiersChanged(M::SHIFT));
-        h.event(key(K::F8, true, M::SHIFT));
-        h.event(key(K::F8, false, M::SHIFT));
+        h.input_mut().events.push(Event::ModifiersChanged(M::SHIFT));
+        h.input_mut().events.push(key(K::F8, true, M::SHIFT));
+        h.input_mut().events.push(key(K::F8, false, M::SHIFT));
         h.run_steps(1);
-        h.event(key(K::Z, false, M::SHIFT));
+        h.input_mut().events.push(key(K::Z, false, M::SHIFT));
         h.run_steps(1);
-        h.event(Event::ModifiersChanged(M::NONE));
+        h.input_mut().events.push(Event::ModifiersChanged(M::NONE));
         h.run_steps(1);
         let typed = (notes(h.state()), h.state().session.live.step, h.state().held.is_empty());
         h.state_mut().exec("options.shortcut", json!({"command": "record.rest"}));
@@ -3880,20 +3924,20 @@ mod tests {
         // A MIDI key struck in the frame of a rest is lengthened by it; let go in the frame of one, it ends first.
         queued.borrow_mut().push(vec![0x90, 62, 100]);
         positions.borrow_mut().push((K::Period, true, 1));
-        h.event(key(K::Period, true, M::NONE));
-        h.event(key(K::Period, false, M::NONE));
+        h.input_mut().events.push(key(K::Period, true, M::NONE));
+        h.input_mut().events.push(key(K::Period, false, M::NONE));
         h.run_steps(1);
         queued.borrow_mut().push(vec![0x80, 62, 0]);
         positions.borrow_mut().push((K::Period, true, 1));
-        h.event(key(K::Period, true, M::NONE));
-        h.event(key(K::Period, false, M::NONE));
+        h.input_mut().events.push(key(K::Period, true, M::NONE));
+        h.input_mut().events.push(key(K::Period, false, M::NONE));
         h.run_steps(1);
         assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * BEAT), (2 * BEAT, 62, 2 * BEAT)], 5 * BEAT));
 
         // The rest just skipped beat four. Slash before a MIDI strike in the same frame fills it.
         positions.borrow_mut().push((K::Slash, true, 0));
-        h.event(key(K::Slash, true, M::NONE));
-        h.event(key(K::Slash, false, M::NONE));
+        h.input_mut().events.push(key(K::Slash, true, M::NONE));
+        h.input_mut().events.push(key(K::Slash, false, M::NONE));
         queued.borrow_mut().push(vec![0x90, 65, 100]);
         h.run_steps(1);
         assert_eq!(notes(h.state()).last(), Some(&(4 * BEAT, 65, BEAT)));
@@ -3904,10 +3948,10 @@ mod tests {
 
         // Two presses in one frame: the first leaves a rest and the second lengthens the note.
         positions.borrow_mut().extend([(K::Period, true, 0), (K::Period, false, 0), (K::Period, true, 1)]);
-        h.event(key(K::Period, true, M::NONE));
-        h.event(key(K::Period, false, M::NONE));
-        h.event(key(K::Period, true, M::NONE));
-        h.event(key(K::Period, false, M::NONE));
+        h.input_mut().events.push(key(K::Period, true, M::NONE));
+        h.input_mut().events.push(key(K::Period, false, M::NONE));
+        h.input_mut().events.push(key(K::Period, true, M::NONE));
+        h.input_mut().events.push(key(K::Period, false, M::NONE));
         queued.borrow_mut().extend([vec![0x90, 67, 100], vec![0x80, 67, 0]]);
         h.run_steps(1);
         assert_eq!(notes(h.state()).last(), Some(&(6 * BEAT, 67, 2 * BEAT)));

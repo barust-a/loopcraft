@@ -152,10 +152,44 @@ mod window_keys {
     impl WindowKeys {
         pub fn run(self, title: &str, options: eframe::NativeOptions, create: eframe::AppCreator<'_>) -> eframe::Result {
             let mut events = EventLoop::with_user_event().build()?;
-            let app = eframe::create_native(title, options, create, &events);
-            events.run_app_on_demand(&mut OrderedWindow { app, keys: self })?;
-            Ok(())
+            with_startup_result(create, |create| {
+                let app = eframe::create_native(title, options, create, &events);
+                events.run_app_on_demand(&mut OrderedWindow { app, keys: self }).map_err(Into::into)
+            })
         }
+    }
+
+    // create_native exposes only the event handler. A window or graphics error exits the
+    // loop before the app creator runs, even when winit itself returns success.
+    fn with_startup_result(create: eframe::AppCreator<'_>, run: impl FnOnce(eframe::AppCreator<'_>) -> eframe::Result) -> eframe::Result {
+        let mut startup = None;
+        run(Box::new(|cc| match create(cc) {
+            Ok(app) => {
+                startup = Some(Ok(()));
+                Ok(app)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                startup = Some(Err(eframe::Error::AppCreation(error)));
+                Err(message.into())
+            }
+        }))?;
+        startup.unwrap_or_else(|| Err(eframe::Error::AppCreation("Could not initialize the desktop window or graphics renderer".into())))
+    }
+
+    #[test]
+    fn desktop_startup_requires_successful_app_creation() {
+        struct App;
+        impl eframe::App for App {
+            fn ui(&mut self, _: &mut egui::Ui, _: &mut eframe::Frame) {}
+        }
+        let close = |create: eframe::AppCreator<'_>| {
+            let _ = create(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+            Ok(())
+        };
+        assert!(with_startup_result(Box::new(|_| Ok(Box::new(App))), |_| Ok(())).is_err());
+        assert!(with_startup_result(Box::new(|_| Err("forced failure".into())), close).unwrap_err().to_string().contains("forced failure"));
+        assert!(with_startup_result(Box::new(|_| Ok(Box::new(App))), close).is_ok());
     }
 
     struct OrderedWindow<'a> {

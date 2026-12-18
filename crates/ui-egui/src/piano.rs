@@ -293,6 +293,10 @@ impl LoopcraftApp {
     }
 }
 
+fn channel_notes(project: &Project, pattern: usize, channel: u32) -> Option<&Vec<Note>> {
+    project.patterns.get(pattern)?.notes.get(&channel)
+}
+
 impl Default for View {
     fn default() -> Self {
         View {
@@ -352,6 +356,26 @@ impl View {
     pub(crate) fn select(&mut self, notes: Vec<usize>, project: &std::sync::Arc<Project>) {
         self.selected = notes;
         self.held.keep(project);
+    }
+
+    /// Step entry appends the new note after removing any notes in the corrected cell.
+    pub(crate) fn stepped(&mut self, channel: usize, pattern: usize, before: &std::sync::Arc<Project>, now: &std::sync::Arc<Project>, result: &Value) {
+        if self.selected_in != (channel, pattern) {
+            return;
+        }
+        let Some(ch) = before.channels.get(channel) else { return };
+        if self.held.stale(before, |then, before| channel_notes(then, pattern, ch.id) == channel_notes(before, pattern, ch.id)) {
+            self.selected.clear();
+        } else if let Some(removed) = result["removed_indexes"].as_array() {
+            self.selected.retain_mut(|i| match removed.binary_search_by_key(&Some(*i as u64), Value::as_u64) {
+                Ok(_) => false,
+                Err(count) => {
+                    *i -= count;
+                    true
+                }
+            });
+        }
+        self.held.keep(now);
     }
 }
 
@@ -854,9 +878,6 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let notes: &Vec<Note> = pat.and_then(|pat| pat.notes.get(&ch.id)).unwrap_or(&no_notes);
     // The selection names notes by their place: it holds while the notes are as the roll left
     // them, and goes when something else (an undo, a command from elsewhere) has changed them.
-    fn channel_notes(project: &Project, pattern: usize, channel: u32) -> Option<&Vec<Note>> {
-        project.patterns.get(pattern)?.notes.get(&channel)
-    }
     if app.piano.held.stale(&project, |then, now| channel_notes(then, pattern, ch.id) == channel_notes(now, pattern, ch.id)) {
         app.piano.selected.clear();
     }

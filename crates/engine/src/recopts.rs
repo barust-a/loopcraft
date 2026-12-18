@@ -470,6 +470,7 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
 /// stopped it is written at the step cursor (replacing what starts there when the cursor was
 /// stepped back to it). Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut removed = Vec::new();
     let on = flag(p, "on").unwrap_or(true);
     let channel = index(p, "channel", s.channel)?;
     let id = s.project.channels.get(channel).map(|c| c.id);
@@ -506,7 +507,9 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
                     let chord = Chord { pattern: s.pattern, channel: id, notes: Vec::new(), len: step_grid(p), revision: 0 };
                     // Only where the cursor was stepped back: not in another pattern or channel selected since.
                     if s.live.revisit.take() == Some((chord.pattern, id)) {
-                        notes_mut(s, &json!({"pattern": chord.pattern, "channel": channel}))?.retain(|n| n.start != step);
+                        let notes = notes_mut(s, &json!({"pattern": chord.pattern, "channel": channel}))?;
+                        removed.extend(notes.iter().enumerate().filter_map(|(i, n)| (n.start == step).then_some(i)));
+                        notes.retain(|n| n.start != step);
                     }
                     chord
                 }
@@ -518,7 +521,11 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
             s.live.stepped = Some(chord);
         }
     }
-    Ok(json!({"step": s.live.step}))
+    let mut out = json!({"step": s.live.step});
+    if !removed.is_empty() {
+        out["removed_indexes"] = json!(removed);
+    }
+    Ok(out)
 }
 
 /// The addressed channel's notes in the selected pattern, to read; none when there is no such channel.
