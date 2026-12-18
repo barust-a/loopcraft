@@ -601,6 +601,13 @@ enum Bound {
     Script(String),
 }
 
+#[derive(PartialEq, Eq)]
+enum NoteSource {
+    Typing,
+    Midi(Arc<str>, u8),
+    Surface,
+}
+
 pub struct LoopcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     updates: updates::Updates,
@@ -692,8 +699,8 @@ pub struct LoopcraftApp {
     /// went down (`None` when it is not to be recorded, or Record as steps wrote it then) and how
     /// hard (see [`LoopcraftApp::play`]).
     held: Vec<(u8, HeldChannel, Option<f64>, Option<f32>)>,
-    /// The notes of `held` the typing keyboard started, which its keys alone may end.
-    typed: Vec<u8>,
+    /// A sounding pitch is released when its last input lets go.
+    down: Vec<(u8, NoteSource)>,
     /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
     /// sounding.
     pedal: Vec<u8>,
@@ -803,7 +810,7 @@ impl LoopcraftApp {
             recording_move: None,
             next_lap: Vec::new(),
             held: Vec::new(),
-            typed: Vec::new(),
+            down: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
             bent: None,
@@ -1792,6 +1799,23 @@ impl LoopcraftApp {
     /// (and recording) until the pedal lifts ([`Self::pedal`]); struck again, it ends and starts
     /// over. `vel` (0–1) is how hard the key was struck; keys with no touch leave it to the engine.
     fn play(&mut self, note: u8, on: bool, vel: Option<f32>) {
+        self.play_from(NoteSource::Surface, note, on, vel);
+    }
+
+    fn play_from(&mut self, source: NoteSource, note: u8, on: bool, vel: Option<f32>) {
+        let key = (note, source);
+        if on {
+            if self.down.contains(&key) {
+                return;
+            }
+            self.down.push(key);
+        } else {
+            let Some(at) = self.down.iter().position(|held| held == &key) else { return };
+            self.down.swap_remove(at);
+            if self.down.iter().any(|(pitch, _)| *pitch == note) {
+                return;
+            }
+        }
         let sustained = self.sustained.iter().position(|key| *key == note).map(|at| self.sustained.swap_remove(at));
         if on && sustained.is_some() {
             self.sound(note, false, None);
@@ -1893,7 +1917,7 @@ impl LoopcraftApp {
                     if note.vel > 0 {
                         self.settings.struck.insert(port.clone(), note.vel);
                     }
-                    self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
+                    self.play_from(NoteSource::Midi(port, note.channel), note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
                 midi::MidiEvent::Control(control) => {
                     let routing = routing.get_or_insert_with(|| controllers::Routing::new(self));
@@ -1945,6 +1969,8 @@ impl LoopcraftApp {
             self.shortcuts(ctx);
             focus::keys(self, ctx);
             self.typing_keyboard(ctx);
+        } else {
+            self.release_typing();
         }
         self.midi_input();
     }
@@ -1953,36 +1979,25 @@ impl LoopcraftApp {
     /// Q 2 W 3 E… from C6 (see [`Self::play`]). The keys are where those are on a US keyboard,
     /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
-        if !self.session.typing_keyboard || ctx.text_edit_focused() {
+        if !self.session.typing_keyboard || ctx.text_edit_focused() || !ctx.input(|i| i.focused) {
+            self.release_typing();
             return;
         }
-        let events: Vec<(u8, bool, bool)> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !pressed || !modifiers.any() => {
-                        Some((typing_note(*key, *physical_key)?, *pressed, modifiers.any()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
-        for (offset, pressed, modified) in events {
-            let note = loopcraft_project::ROOT_KEY + offset;
-            let typed = self.typed.contains(&note);
-            if pressed {
-                if !typed && !self.held.iter().any(|h| h.0 == note) {
-                    self.typed.push(note);
-                }
-            } else {
-                self.typed.retain(|n| *n != note);
-                // A key let go with a modifier down still ends the note it started, and touches
-                // nothing else (a MIDI key holding the same note).
-                if modified && !typed {
-                    continue;
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } = event
+                    && (!pressed || !modifiers.any())
+                    && let Some(offset) = typing_note(*key, *physical_key)
+                {
+                    self.play_from(NoteSource::Typing, loopcraft_project::ROOT_KEY + offset, *pressed, None);
                 }
             }
-            self.play(note, pressed, None);
+        });
+    }
+
+    fn release_typing(&mut self) {
+        while let Some(&(note, _)) = self.down.iter().find(|(_, source)| *source == NoteSource::Typing) {
+            self.play_from(NoteSource::Typing, note, false, None);
         }
     }
 
@@ -2320,10 +2335,7 @@ impl LoopcraftApp {
         }
     }
 
-    /// The hint bar at the end of the bar's lower row: the last error, a notice, the lead-in, the
-    /// chord the held keys sound, the chord the piano roll's selection sounds (followed by what
-    /// the control under the pointer does), or what that control does; at rest, how far into the
-    /// song the playhead is.
+    /// The hint bar leads with the held or selected chord, alongside the active message.
     fn hint_bar(&self, p: &egui::Painter, well: Rect) {
         widgets::sunken(p, well, 5.0, t::INSET());
         let (text, color, chord) = self.hint_text();
@@ -2354,22 +2366,25 @@ impl LoopcraftApp {
             LeadIn::Input if self.recording => "Waiting for input: the first note or sound starts recording",
             LeadIn::Input => "Waiting for input: the first note starts playback",
         };
-        let (text, color) = if !self.status.is_empty() {
-            (self.status.clone(), t::RECORD())
+        let (message, color) = if !self.status.is_empty() {
+            (self.status.as_str(), t::RECORD())
         } else if !self.notice.is_empty() {
-            (self.notice.clone(), t::TEXT())
+            (self.notice.as_str(), t::TEXT())
         } else if !lead.is_empty() {
-            (lead.to_string(), t::ACCENT())
-        } else if let Some(chord) = &chord {
-            // A selected chord goes ahead of the hover hint, which the grid under the pointer that
-            // selected it gives too; a held one stands alone.
-            let text = if is_held || self.hint_shown.is_empty() { chord.clone() } else { format!("{chord} · {}", self.hint_shown) };
-            (text, t::ACCENT())
-        } else if !self.hint_shown.is_empty() {
-            (self.hint_shown.clone(), t::TEXT())
+            (lead, t::ACCENT())
+        } else if chord.is_some() {
+            (if is_held { "" } else { self.hint_shown.as_str() }, t::ACCENT())
         } else {
-            let secs = self.session.secs_at(self.transport.tick);
-            (format!("{}:{:02}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32, (secs.fract() * 100.0) as u32), t::TEXT_DIM())
+            (self.hint_shown.as_str(), t::TEXT())
+        };
+        let (text, color) = match &chord {
+            Some(name) if message.is_empty() => (name.clone(), color),
+            Some(name) => (format!("{name} · {message}"), color),
+            None if !message.is_empty() => (message.to_owned(), color),
+            None => {
+                let secs = self.session.secs_at(self.transport.tick);
+                (format!("{}:{:02}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32, (secs.fract() * 100.0) as u32), t::TEXT_DIM())
+            }
         };
         (text, color, chord)
     }
@@ -3289,6 +3304,9 @@ impl eframe::App for LoopcraftApp {
             return;
         }
         self.begin_frame(ctx);
+        if ctx.input(|i| !i.focused || i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.release_typing();
+        }
         // Here rather than in `ui`, which does not run while the window is hidden: a plugin's
         // editor that covers it whole still needs its timers and events.
         if let Some(host) = self.plugin_host.as_mut() {
@@ -3672,17 +3690,77 @@ mod tests {
         }
         assert!(app.held.is_empty() && app.hint_text().2.is_none());
 
-        // The same triad held on a MIDI keyboard: Shift+Z let go there ends none of it.
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = app.with_midi_input(Box::new(Queued(queued.clone())));
+        // A modified typing press starts nothing, whichever key comes up first. A real
+        // typing press shares C with the MIDI keyboard until both release it.
+        queued.borrow_mut().extend([60, 64, 67].map(|n| vec![0x90, n, 100]));
+        app.midi_input();
+        for (press, release) in
+            [(egui::Modifiers::SHIFT, egui::Modifiers::SHIFT), (egui::Modifiers::SHIFT, egui::Modifiers::NONE), (egui::Modifiers::NONE, egui::Modifiers::NONE)]
+        {
+            key(&mut app, egui::Key::Z, true, press);
+            key(&mut app, egui::Key::Z, false, release);
+            assert_eq!(app.hint_text().0, "C major");
+        }
+        key(&mut app, egui::Key::Z, true, egui::Modifiers::NONE);
+        queued.borrow_mut().push(vec![0x80, 60, 0]);
+        app.midi_input();
+        assert_eq!(app.hint_text().0, "C major");
+        key(&mut app, egui::Key::Z, false, egui::Modifiers::NONE);
+        queued.borrow_mut().extend([64, 67].map(|n| vec![0x80, n, 0]));
+        app.midi_input();
+        assert!(app.held.is_empty() && app.hint_text().2.is_none());
+    }
+
+    #[test]
+    fn interrupted_typing_clears_the_chord_but_keeps_shared_midi_notes() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (app, _dir) = app("interrupted-chord");
+        let mut app = app.with_midi_input(Box::new(Queued(queued.clone())));
+        queued.borrow_mut().push(vec![0x90, 60, 100]);
+        app.midi_input();
+        for (typing_enabled, focused, editing) in [(false, true, false), (true, false, false), (true, true, true)] {
+            let ctx = egui::Context::default();
+            app.session.typing_keyboard = true;
+            let events = [egui::Key::Z, egui::Key::C, egui::Key::B].map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ctx.begin_pass(egui::RawInput { events: events.to_vec(), ..Default::default() });
+            app.typing_keyboard(&ctx);
+            ctx.end_pass().textures_delta.clear();
+            assert_eq!(app.hint_text().0, "C major");
+
+            app.session.typing_keyboard = typing_enabled;
+            ctx.begin_pass(egui::RawInput { focused, ..Default::default() });
+            if editing {
+                let field = egui::Id::unique("chord-test-field");
+                egui::text_edit::TextEditState::default().store(&ctx, field);
+                ctx.memory_mut(|m| m.request_focus(field));
+            }
+            app.typing_keyboard(&ctx);
+            ctx.end_pass().textures_delta.clear();
+            assert!(app.hint_text().2.is_none());
+            assert_eq!(app.held.iter().map(|h| h.0).collect::<Vec<_>>(), [60]);
+        }
+    }
+
+    #[test]
+    fn the_count_in_and_played_chord_share_the_hint_bar() {
+        let (mut app, _dir) = app("count-in-chord");
+        app.exec("options.precount", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
         for note in [60, 64, 67] {
             app.play(note, true, None);
         }
-        key(&mut app, egui::Key::Z, true, egui::Modifiers::SHIFT);
-        key(&mut app, egui::Key::Z, false, egui::Modifiers::SHIFT);
-        assert!(app.held.len() == 3 && app.hint_text().0 == "C major");
-        for note in [60, 64, 67] {
-            app.play(note, false, None);
-        }
-        assert!(app.held.is_empty() && app.hint_text().2.is_none());
+        let text = app.hint_text().0;
+        assert!(text.starts_with("C major") && text.contains("Counting in"), "{text}");
     }
 
     #[test]

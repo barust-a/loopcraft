@@ -2239,7 +2239,10 @@ mod tests {
         h.state_mut().session.view.piano.tool = Tool::Select;
         h.run_steps(2);
         let (from, to) = (cell(&h, 2.0, 68), cell(&h, 22.0, 59));
+        h.state_mut().notice = "Imported MIDI".into();
         drag(&mut h, from, to);
+        assert_eq!(h.state().hint_text().0, "C major · Imported MIDI");
+        h.state_mut().notice.clear();
         assert_eq!(h.state().piano.selected, [0, 1, 2]);
         let (said, hover) = (h.state().hint_text().0, h.state().hint_shown.clone());
         assert!(!hover.is_empty() && said == format!("C major · {hover}"), "{said}");
