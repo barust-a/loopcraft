@@ -609,10 +609,13 @@ fn onsets(notes: &[Note]) -> BTreeMap<Tick, Vec<&Note>> {
 
 /// The chord an arpeggio started by the first note of `group` runs over, lowest key first.
 fn chord_of(group: &[&Note]) -> Vec<Tone> {
-    let mut chord: Vec<Tone> =
-        group.iter().take(MAX_CHORD).map(|m| Tone { key: m.key, cutoff: m.cutoff, resonance: m.resonance, release: m.release, porta: m.porta }).collect();
+    let mut chord: Vec<Tone> = group.iter().take(MAX_CHORD).map(|n| tone(n)).collect();
     Tone::order(&mut chord);
     chord
+}
+
+fn tone(n: &Note) -> Tone {
+    Tone { key: n.key, cutoff: n.cutoff, resonance: n.resonance, release: n.release, porta: n.porta }
 }
 
 /// `n`, written for channel `id`, as playback gives it to its channel.
@@ -660,6 +663,31 @@ fn alike(channels: &[Channel], a: &[(f64, Event)], b: &[(f64, Event)]) -> bool {
             let step = channels.get(x.channel).map_or(1.0, |c| f64::from(c.settings.gate()));
             at.round() == bt.round() && (x.len - y.len).abs() <= step / 2.0 + 1e-6 && bare(x) == bare(y)
         })
+}
+
+/// Compare each trigger independently: its chord emits at most MAX_EVENTS with the arp on.
+fn unchanged_without_arp(on: &[Channel], off: &[Channel], ch: usize, id: u32, notes: &[Note]) -> bool {
+    let mut before = Vec::with_capacity(channel::MAX_EVENTS);
+    let mut after = Vec::with_capacity(channel::MAX_EVENTS);
+    let mut one = Vec::with_capacity(channel::MAX_EVENTS);
+    onsets(notes).values().all(|group| {
+        let Some(first) = group.first() else { return true };
+        before.clear();
+        after.clear();
+        channel::expand(on, ch, &played(first, id), &chord_of(group), &mut before);
+        for n in group {
+            one.clear();
+            channel::expand(off, ch, &played(n, id), &[], &mut one);
+            if after.len() + one.len() > before.len() {
+                return false;
+            }
+            after.append(&mut one);
+        }
+        let order = |a: &Event, b: &Event| a.channel.cmp(&b.channel).then(a.at.total_cmp(&b.at)).then(a.key.cmp(&b.key));
+        before.sort_by(order);
+        after.sort_by(order);
+        before == after
+    })
 }
 
 /// The channel's arpeggiator played out into its score in the pattern, and switched off so the
@@ -744,7 +772,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // Arp is the channel's own: its notes in the other patterns, left as they are, must play exactly as
     // they do without it.
     let elsewhere = project.patterns.iter().enumerate().filter(|(i, _)| *i != pattern).filter_map(|(_, pat)| pat.notes.get(&live.id));
-    if elsewhere.into_iter().any(|other| heard(&project.channels, ch, live.id, other, swing, ms) != heard(&off, ch, live.id, other, swing, ms)) {
+    if elsewhere.into_iter().any(|other| !unchanged_without_arp(&project.channels, &off, ch, live.id, other)) {
         return Err(bad(format!("channel {ch}'s arpeggiator also plays its notes in other patterns, which switching it off would change")));
     }
     // A chord plays its whole arpeggio when it plays (swing and time shift applied) inside the pattern's
@@ -767,19 +795,35 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         let loops =
             markers.iter().filter(|m| m.kind == MarkerKind::Loop).map(|m| (markers.iter().map(|o| o.tick).filter(|t| *t < m.tick).max().unwrap_or(0), m.tick));
         // Playback can enter a loop from the song start before repeating from the loop start.
-        let windows: Vec<_> =
-            std::iter::once((0, end)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b.min(end)), (a, b.min(end))])).collect();
+        let windows: Vec<_> = std::iter::once((0, end)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b), (a, b)])).collect();
+        let playback_end = windows.iter().map(|&(_, b)| b).max().unwrap_or(end);
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
         let automation: Vec<_> = clips
             .iter()
             .filter(audible)
             .filter_map(|c| {
                 let ClipSource::Automation { index } = c.source else { return None };
-                match project.automation.get(index)?.target {
-                    Target::ChannelSetting { channel, .. } if channel == live.id => Some(c),
-                    Target::Tempo => Some(c),
-                    _ => None,
+                let target = &project.automation.get(index)?.target;
+                let mut shift_range = (shift, shift);
+                let mut swing_range = (late, late);
+                match *target {
+                    Target::ChannelSetting { channel, setting } if channel == live.id => {
+                        let field = ChannelSettings::FIELDS.get(setting)?;
+                        match field.desc.id {
+                            "offset" => shift_range = (f64::from(field.desc.min) * ms, f64::from(field.desc.max) * ms),
+                            "swing" => swing_range = (0.0, swing),
+                            _ => {}
+                        }
+                    }
+                    Target::Tempo => {
+                        let scale = project.automation_scale(target)?;
+                        let per_bpm = f64::from(set.offset()) * f64::from(PPQ) / 60_000.0;
+                        let (a, b) = (per_bpm * f64::from(scale.min), per_bpm * f64::from(scale.max));
+                        shift_range = (a.min(b), a.max(b));
+                    }
+                    _ => return None,
                 }
+                Some((c, shift_range, swing_range))
             })
             .collect();
         for clip in clips.iter().filter(audible) {
@@ -787,21 +831,40 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             if index == pattern
                 && windows.iter().any(|&(a, b)| {
                     let (lo, hi) = (a.max(clip.start), b.min(clip.end()));
-                    lo < hi && split(((lo - clip.start).saturating_add(clip.offset), (hi - clip.start).saturating_add(clip.offset)))
+                    if lo >= hi {
+                        return false;
+                    }
+                    if project.play_cut_notes && lo == clip.start && clip.offset > 0 {
+                        let mut chord = Vec::with_capacity(MAX_CHORD);
+                        let cut = score.iter().chain(&written).filter(|n| !n.slide && !n.muted).any(|n| {
+                            let into = f64::from(clip.offset) - channel::start(live, n.start, swing, ms);
+                            let mut held = false;
+                            if into > 0.0 {
+                                channel::written(&project.channels, ch, (std::slice::from_ref(n), n), into, &mut chord, tone, |_, _, _, _| held = true);
+                            }
+                            held
+                        });
+                        if cut {
+                            return true;
+                        }
+                    }
+                    split(((lo - clip.start).saturating_add(clip.offset), (hi - clip.start).saturating_add(clip.offset)))
                 })
             {
                 return Err(split_error());
             }
             let origin = f64::from(clip.start) - f64::from(clip.offset);
             let notes = project.patterns.get(index).and_then(|p| p.notes.get(&live.id));
-            for auto in &automation {
-                let (lo, hi) = (auto.start.max(clip.start), auto.end().min(clip.end()).min(end));
+            for &(auto, shift_range, swing_range) in &automation {
+                let (lo, hi) = (auto.start.max(clip.start), auto.end().min(clip.end()).min(playback_end));
                 if lo >= hi {
                     continue;
                 }
                 if notes.into_iter().flatten().filter(|n| !n.muted && !n.slide).any(|n| {
-                    let at = origin + channel::start(live, n.start, swing, ms);
-                    at >= f64::from(clip.start) && at < f64::from(hi) && at + f64::from(n.len.max(1)) * gate > f64::from(lo)
+                    // The isolated arp has neutral channel timing, so apply each possible shift before clamping.
+                    let onset = |swing, shift: f64| origin + (channel::start(&alone[0], n.start, swing, 0.0) + shift).max(0.0);
+                    let (a, b) = (onset(swing_range.0, shift_range.0), onset(swing_range.1, shift_range.1));
+                    b >= f64::from(clip.start) && a < f64::from(hi) && b + f64::from(n.len.max(1)) * gate > f64::from(lo)
                 }) {
                     return Err(bad(format!("tempo or channel settings are automated while channel {ch}'s arpeggio plays in the song")));
                 }
@@ -1618,6 +1681,21 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "automation.add", json!({"target": {"type": "channel-setting", "channel": id, "setting": "gate"}, "place": true}));
         refused(&mut s, "automated Length");
+        let mut s = pitched(&triad, json!({"arp": "up", "offset": 100}));
+        s.edit().tempo = 120.0;
+        let id = s.project.channels[s.channel].id;
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        let shift = run(
+            &mut s,
+            "automation.add",
+            json!({
+                "target": {"type": "channel-setting", "channel": id, "setting": "offset"}, "points": [[0, 0.5]], "place": true
+            }),
+        )["clip"]
+            .as_u64()
+            .unwrap() as usize;
+        s.edit().clips[shift].len = 12;
+        refused(&mut s, "automation moves the chord inside the shift clip");
         // A chord the key range leaves silent has no arpeggio to write.
         refused(&mut pitched(&triad, json!({"arp": "up", "key_low": 72, "key_high": 84})), "a silent chord");
         // A clip that starts inside the arpeggio skips its chord but would play its later steps.
@@ -1625,6 +1703,11 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 24, "len": 360}));
         refused(&mut s, "a trimmed clip");
+        s.edit().clips[0].offset = 92;
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        refused(&mut s, "the clip resumes four ticks of the chord after the last written step ends");
+        run(&mut s, "options.playCutNotes", json!({"on": false}));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         // Shifted 50 ms late, the last step plays past a clip that ends after it is written.
         let mut s = pitched(&triad, json!({"arp": "up", "offset": 50}));
         s.edit().tempo = 120.0;
@@ -1635,6 +1718,10 @@ mod tests {
         let mut s = pitched(&triad, json!({"arp": "up"}));
         run(&mut s, "pattern.clone", json!({}));
         refused(&mut s, "another pattern's arpeggio");
+        let id = s.project.channels[s.channel].id;
+        let other = s.edit().patterns[0].notes.get_mut(&id).unwrap();
+        other.extend((1..20_000).map(|i| Note { start: i * STEP, len: STEP * 128, ..Note::default() }));
+        refused(&mut s, "the first chord already differs in a large imported score");
         // A tempo curve times written steps differently from an arpeggio timed from its chord.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         run(&mut s, "playlist.addClip", json!({"start": 0}));
@@ -1671,6 +1758,11 @@ mod tests {
         run(&mut s, "marker.add", json!({"tick": 96, "kind": "loop"}));
         run(&mut s, "arrangement.select", json!({"arrangement": 0}));
         refused(&mut s, "the alternate arrangement loops back into the arpeggio");
+        let mut s = pitched(&[(96, 96, 60), (96, 96, 64), (96, 96, 67)], json!({"arp": "up"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "marker.add", json!({"tick": 96, "kind": "end"}));
+        s.loop_range = Some((100, 170));
+        refused(&mut s, "the song loop plays past End and repeats without the chord");
         // A note of another pattern keeps the length the arpeggio gave it, to the fraction of a tick.
         let mut s = Session::default();
         run(&mut s, "channel.add", json!({"kind": "pluck"}));
