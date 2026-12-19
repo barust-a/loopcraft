@@ -601,7 +601,7 @@ enum Bound {
     Script(String),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum NoteSource {
     Typing,
     Midi(Arc<str>, u8),
@@ -1998,6 +1998,18 @@ impl LoopcraftApp {
     fn release_typing(&mut self) {
         while let Some(&(note, _)) = self.down.iter().find(|(_, source)| *source == NoteSource::Typing) {
             self.play_from(NoteSource::Typing, note, false, None);
+        }
+    }
+
+    /// The MIDI inputs closed (Settings ▸ MIDI opens them again from scratch): the keys and
+    /// sustain pedals they held will send no release, so they let go now. A pitch the typing
+    /// keyboard or another surface still holds keeps sounding.
+    fn release_midi(&mut self) {
+        while let Some((note, source)) = self.down.iter().find(|(_, source)| matches!(source, NoteSource::Midi(..))).cloned() {
+            self.play_from(source, note, false, None);
+        }
+        for channel in self.pedal.clone() {
+            self.pedal(channel, false);
         }
     }
 

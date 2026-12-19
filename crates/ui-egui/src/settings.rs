@@ -482,6 +482,8 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
             app.status = format!("MIDI input: {e}");
         }
         app.settings.midi_applied = Some(prefs.midi_inputs.clone());
+        // Every connection closed on the way: what they held hears no release.
+        app.release_midi();
     }
     if app.settings.midi_out_applied.as_ref() != Some(&prefs.midi_output_port)
         && let Some(midi) = app.settings.midi_out.as_mut()
@@ -1726,6 +1728,46 @@ mod tests {
         app.settings.rescan();
         sync(&mut app, &ctx);
         assert!(ports.open.borrow().contains("Pads") && listed(&mut app.settings)[2] == ["Keys", "Pads"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_port_switched_off_lets_go_of_its_keys_and_their_chord() {
+        let dir = sandbox("midi-off");
+        let ctx = egui::Context::default();
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+        let play = |app: &mut LoopcraftApp, port, message| {
+            ports.sent.borrow_mut().push((port, message));
+            app.midi_input();
+        };
+        let keys = |app: &LoopcraftApp| app.held.iter().map(|h| h.0).collect::<BTreeSet<_>>();
+        app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
+        sync(&mut app, &ctx);
+        // C–E–G held on Keys, its pedal down, and E on the typing keyboard as well.
+        for key in [60, 64, 67] {
+            play(&mut app, "Keys", [0x90, key, 100]);
+        }
+        play(&mut app, "Keys", [0xB0, 64, 127]);
+        app.play_from(crate::NoteSource::Typing, 64, true, None);
+        assert_eq!(app.hint_text().0, "C major");
+
+        // Keys switched off sends no releases: its keys and pedal let go, the typed E keeps sounding.
+        app.exec("options.set", json!({"midi_inputs": ["Pads"]}));
+        sync(&mut app, &ctx);
+        assert_eq!(keys(&app), BTreeSet::from([64]));
+        assert_ne!(app.hint_text().0, "C major");
+        app.play_from(crate::NoteSource::Typing, 64, false, None);
+        assert!(app.held.is_empty() && app.sustained.is_empty() && app.pedal.is_empty());
+
+        // The pitches played again on the typing keyboard come and go as their own.
+        for key in [60, 64, 67] {
+            app.play_from(crate::NoteSource::Typing, key, true, None);
+        }
+        assert_eq!(app.hint_text().0, "C major");
+        app.release_typing();
+        assert!(app.held.is_empty());
+        assert_ne!(app.hint_text().0, "C major");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
