@@ -854,13 +854,15 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(split_error());
             }
             let origin = f64::from(clip.start) - f64::from(clip.offset);
-            let notes = project.patterns.get(index).and_then(|p| p.notes.get(&live.id));
+            let notes = project.patterns.get(index).and_then(|p| p.notes.get(&live.id)).map_or(&[][..], Vec::as_slice);
+            // In this pattern's clips the written steps replace the chords, and automation can move them too.
+            let steps: &[Note] = if index == pattern { &written } else { &[] };
             for &(auto, shift_range, swing_range) in &automation {
                 let (lo, hi) = (auto.start.max(clip.start), auto.end().min(clip.end()).min(playback_end));
                 if lo >= hi {
                     continue;
                 }
-                if notes.into_iter().flatten().filter(|n| !n.muted && !n.slide).any(|n| {
+                if notes.iter().chain(steps).filter(|n| !n.muted && !n.slide).any(|n| {
                     // The isolated arp has neutral channel timing, so apply each possible shift before clamping.
                     let onset = |swing, shift: f64| origin + (channel::start(&alone[0], n.start, swing, 0.0) + shift).max(0.0);
                     let (a, b) = (onset(swing_range.0, shift_range.0), onset(swing_range.1, shift_range.1));
@@ -1696,6 +1698,21 @@ mod tests {
             .unwrap() as usize;
         s.edit().clips[shift].len = 12;
         refused(&mut s, "automation moves the chord inside the shift clip");
+        // The trimmed clip skips the chord, but automated Shift ms would move the last written step into it.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        s.edit().tempo = 120.0;
+        let id = s.project.channels[s.channel].id;
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 84, "len": 96}));
+        let shift = run(
+            &mut s,
+            "automation.add",
+            json!({"target": {"type": "channel-setting", "channel": id, "setting": "offset"}, "points": [[0, 1.0]], "place": true}),
+        )["clip"]
+            .as_u64()
+            .unwrap() as usize;
+        s.edit().clips[shift].len = 12;
+        refused(&mut s, "automation shifts a written step into the trimmed clip");
         // A chord the key range leaves silent has no arpeggio to write.
         refused(&mut pitched(&triad, json!({"arp": "up", "key_low": 72, "key_high": 84})), "a silent chord");
         // A clip that starts inside the arpeggio skips its chord but would play its later steps.
