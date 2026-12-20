@@ -151,6 +151,8 @@ layer under or over the channel, more echoes than one note makes, swing that wou
 that plays past the pattern's loop, across the edge of a playlist clip of it or across the song's
 loop or end, notes of the channel in other patterns that would play differently without the
 arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
+Linking a mixer Peak Controller or Envelope Controller to tempo or any setting of this channel
+also prevents the write, even in pattern mode.
 The check covers every arrangement, including the first pass into a song loop and each repeat.
 One undo brings back the chords and the arpeggiator.
 
