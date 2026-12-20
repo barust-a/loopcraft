@@ -42,7 +42,11 @@ pub const COMMANDS: &[Command] = &[
         let target = last_tweaked(s)?;
         automation_add(s, &json!({"target": target, "place": true}))
     }),
-    cmd("options.midiRemote", "Enable MIDI remote control", "Options/Enable MIDI remote control", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_remote)),
+    cmd("options.midiRemote", "Enable MIDI remote control", "Options/Enable MIDI remote control", "", ON, |s, p| {
+        let on = flag(p, "on").unwrap_or(!s.controllers.switches.midi_remote);
+        s.controllers.set_switches(Switches { midi_remote: on, ..s.controllers.switches });
+        Ok(json!({"on": on}))
+    }),
     cmd("options.midiOutput", "Enable MIDI output", "Options/Enable MIDI output", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_output)),
     cmd("options.midiSync", "Enable MIDI master sync", "Options/Enable MIDI master sync", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_sync)),
     cmd("options.midiClockIn", "Follow external MIDI clock", "Options/Follow external MIDI clock", "", ON, |s, p| {
@@ -59,8 +63,12 @@ pub const COMMANDS: &[Command] = &[
     // Saved with the preferences at once, as Settings saves them.
     cmd("options.midiPickup", "Controller pickup", "Options/Controller pickup", "", ON, |s, p| {
         let on = flag(p, "on").unwrap_or(!s.controllers.switches.midi_pickup);
-        crate::bounce::sub(s, "options.set", &json!({"midi_pickup": on}))?;
-        Ok(json!({"on": on}))
+        let prefs = crate::bounce::sub(s, "options.set", &json!({"midi_pickup": on}))?;
+        let mut out = json!({"on": on});
+        if let Some(warning) = prefs["warning"].as_str() {
+            out["warnings"] = json!([format!("Controller pickup applies only for this run ({warning})")]);
+        }
+        Ok(out)
     }),
     cmd("options.multilink", "Multilink to controllers", "Options/Multilink to controllers", "", ON, multilink),
     cmd("view.remoteControl", "Remote control", "View/Remote control", "", OPEN, |s, p| toggle(s, p, |v| &mut v.remote_control)),
@@ -166,6 +174,13 @@ pub struct Controllers {
 }
 
 impl Controllers {
+    pub(crate) fn set_switches(&mut self, switches: Switches) {
+        if !switches.midi_remote {
+            self.heard.clear();
+        }
+        self.switches = switches;
+    }
+
     /// As [`Session::checked`]: whether the switch the command `id` toggles is on.
     pub fn checked(&self, id: &str) -> Option<bool> {
         Some(match id {
@@ -439,6 +454,7 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(link) = s.controllers.learn(&s.project, (channel, cc)) {
         connect(s, link)?;
+        s.controllers.heard.remove(&(channel, cc));
         // A new link is worth saving, whether or not this move reaches its parameter.
         s.dirty = true;
         // Followed now, so this move is the first the new link hears.
@@ -628,6 +644,56 @@ mod tests {
         run(&mut s, "channel.remove", json!({"channel": 0}));
         assert_eq!(target_name(&s, &Target::ChannelVolume { channel: 1 }), "(gone)");
         run(&mut s, "controller.input", json!({"cc": 20, "value": 0.0}));
+    }
+
+    #[test]
+    fn pickup_restarts_after_remote_control_resumes() {
+        let mut s = Session::default();
+        let fader = Target::InsertVolume { insert: 1 };
+        let cc = |s: &mut Session, value: f32| run(s, "controller.input", json!({"cc": 7, "value": value}));
+        run(&mut s, "controller.link", json!({"target": fader, "cc": 7}));
+        run(&mut s, "options.set", json!({"midi_remote": true, "midi_pickup": true}));
+        for (id, off) in [("options.midiRemote", json!({"on": false})), ("options.set", json!({"midi_remote": false}))] {
+            s.edit().apply_automation(&fader, 0.75);
+            cc(&mut s, 0.75);
+            cc(&mut s, 0.9);
+            run(&mut s, id, off);
+            s.edit().apply_automation(&fader, 0.75);
+            assert_eq!(cc(&mut s, 0.1)["ignored"], true);
+            run(&mut s, "options.midiRemote", json!({"on": true}));
+            cc(&mut s, 0.11);
+            assert_eq!(s.project.automation_level(&fader), Some(0.75));
+            cc(&mut s, 0.8);
+            assert_eq!(s.project.automation_level(&fader), Some(0.8));
+        }
+    }
+
+    #[test]
+    fn relearning_the_same_link_restarts_pickup() {
+        let mut s = Session::default();
+        let fader = Target::InsertVolume { insert: 1 };
+        let cc = |s: &mut Session, value: f32| run(s, "controller.input", json!({"cc": 7, "value": value}));
+        run(&mut s, "options.midiPickup", json!({"on": true}));
+        s.edit().apply_automation(&fader, 0.75);
+        run(&mut s, "controller.learn", json!({"target": fader}));
+        cc(&mut s, 0.748);
+        assert_eq!(s.project.automation_level(&fader), Some(0.748));
+        cc(&mut s, 0.75);
+        run(&mut s, "controller.learn", json!({"target": fader}));
+        cc(&mut s, 0.1);
+        assert_eq!(s.project.automation_level(&fader), Some(0.75));
+        cc(&mut s, 0.8);
+        assert_eq!(s.project.automation_level(&fader), Some(0.8));
+    }
+
+    #[test]
+    fn pickup_warns_when_preferences_cannot_be_saved() {
+        let mut s = Session::default();
+        let prefs = crate::autosave::data_dir().unwrap().join("prefs.json");
+        std::fs::create_dir_all(prefs).unwrap();
+        let out = run(&mut s, "options.midiPickup", json!({"on": true}));
+        assert!(s.controllers.switches.midi_pickup);
+        assert!(out["warnings"][0].as_str().unwrap().contains("only for this run"));
     }
 
     #[test]

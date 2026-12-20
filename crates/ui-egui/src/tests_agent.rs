@@ -53,9 +53,13 @@ fn a_double_click_does_what_the_hints_promise() {
     rig.key("Enter");
     assert_eq!((rig.app().session.project.mixer[1].name.as_str(), rig.has("prompt.text")), ("Drums", false));
 
-    // So do a playlist track's name and a time marker; Escape leaves them as they were.
+    // So do a playlist track's name and a time marker's menu; Escape leaves them as they were.
     for (id, title) in [("playlist.track1.name", "Rename track"), ("playlist.marker0", "Rename marker")] {
-        rig.double_click(id);
+        if id == "playlist.marker0" {
+            rig.pick(rig.rect(id).center(), "playlist.marker.menu", "rename");
+        } else {
+            rig.double_click(id);
+        }
         assert_eq!(rig.app().prompt.as_ref().map(|prompt| prompt.title.as_str()), Some(title), "{id}");
         rig.text("Other");
         rig.key("Escape");
@@ -518,8 +522,9 @@ fn a_count_in_comes_before_the_take_and_loop_record_replaces_lap_by_lap() {
 fn step_entry_writes_typed_notes_at_the_cursor_while_the_song_stands() {
     let mut rig = rig(bare());
     rig.run("options.stepEdit", json!({"on": true}));
-    rig.click("snap");
-    rig.click("snap");
+    for _ in 0..3 {
+        rig.click("snap");
+    }
     assert_eq!(rig.app().session.view.snap, loopcraft_engine::views::Snap::Beat);
     rig.key("Z");
     assert!(notes(&rig).is_empty(), "only with Record armed");

@@ -512,11 +512,25 @@ pub fn sunken(p: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
 /// (from the middle when its default is the middle, as a pan's is), round a disc with a pointer.
 /// Returns the new value while dragged; double-click resets.
 pub fn knob(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, value: f32, default: f32, hint: &str) -> Option<f32> {
+    knob_with_direction::<true>(app, ui, id, rect, value, default, hint)
+}
+
+/// The direction of rotation affects the pointer and its drag; slider actions use the value's own scale.
+pub fn knob_with_direction<const CLOCKWISE_INCREASES: bool>(
+    app: &mut LoopcraftApp,
+    ui: &Ui,
+    id: &str,
+    rect: Rect,
+    value: f32,
+    default: f32,
+    hint: &str,
+) -> Option<f32> {
     let resp = hit(app, ui, id, rect, Sense::click_and_drag(), hint);
     let p = ui.painter();
     let (c, r) = (rect.center(), rect.width().min(rect.height()) * 0.5 - 1.0);
     let near = hover(p, &resp);
-    knob_face(p, c, r, value, (default - 0.5).abs() < 1e-3, near);
+    let angle = if CLOCKWISE_INCREASES { value } else { 1.0 - value };
+    knob_face(p, c, r, angle, (default - 0.5).abs() < 1e-3, near);
     access(app, ui, resp.id, |node| focus::slider(node, value, None));
     if resp.double_clicked() {
         return Some(default);
@@ -524,7 +538,7 @@ pub fn knob(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, value: f32, d
     if let Some(nudge) = app.focus.nudge(ui, &resp) {
         return Some(nudge.of(value, default));
     }
-    drag_amount(ui, &resp, 140.0).map(|d| (value + d).clamp(0.0, 1.0))
+    drag_amount(ui, &resp, 140.0).map(|d| (if CLOCKWISE_INCREASES { value + d } else { value - d }).clamp(0.0, 1.0))
 }
 
 /// `n` small dots evenly along a knob's travel, `radius` out from its centre `c`: its scale.
@@ -760,10 +774,23 @@ pub struct Swept {
     pub path: Vec<(Pos2, Pos2)>,
     /// The undo key of the whole gesture.
     pub key: String,
+    /// Where it was pressed, and where the pointer has got to (where it was let go, once done).
+    pub origin: Pos2,
+    pub at: Pos2,
     /// The button was let go this frame after a drag or Escape.
     pub done: bool,
     /// Then, which of the frame's events let it go: that release is no click.
     release: Option<usize>,
+    /// Escape called it off.
+    off: bool,
+}
+
+impl Swept {
+    /// Its button was let go this frame after a drag Escape did not call off (not cut off by the
+    /// window losing focus).
+    pub fn finished(&self) -> bool {
+        self.release.is_some() && !self.off
+    }
 }
 
 impl Sweep {
@@ -812,7 +839,12 @@ impl Sweep {
     /// Where the pointer is, while the press held is a drag Escape has not called off and the
     /// pointer is in the window.
     pub fn at(&self) -> Option<Pos2> {
-        self.held.as_ref().filter(|held| held.drag && !held.off && !held.lost).map(|held| held.at)
+        self.stroke().map(|(_, at)| at)
+    }
+
+    /// Where the press held was made and where the pointer is, on the same terms as [`Sweep::at`].
+    pub fn stroke(&self) -> Option<(Pos2, Pos2)> {
+        self.held.as_ref().filter(|held| held.drag && !held.off && !held.lost).map(|held| (held.origin, held.at))
     }
 
     /// For each sweep this frame (the one held from before through its release, then each pressed
@@ -945,7 +977,16 @@ fn follow(ui: &Ui, mut held: Held, keep: &mut Option<Held>, cut: &mut Vec<(egui:
     let done = let_go && (held.drag || held.off);
     let release = release.filter(|_| done);
     let path = if held.drag { std::mem::take(&mut held.path) } else { Vec::new() };
-    let swept = (done || !path.is_empty()).then(|| Swept { button: held.button, path, key: held.key.clone(), done, release });
+    let swept = (done || !path.is_empty()).then(|| Swept {
+        button: held.button,
+        path,
+        key: held.key.clone(),
+        origin: held.origin,
+        at: held.at,
+        done,
+        release,
+        off: held.off,
+    });
     if !let_go {
         *keep = Some(held);
     }
