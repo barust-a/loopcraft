@@ -817,11 +817,15 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 Some((c, target, field))
             })
             .collect();
-        // Tempo and Shift ms curves can overlap: the shift is bounded by every pairing of their extremes.
+        // Curves can overlap. Bound the onset and duration together so a delayed, stretched chord
+        // that still sounds at a clip's trim is included even when neither curve alone would reach it.
         let (mut offsets, mut tempos) = ((f64::from(set.offset()), f64::from(set.offset())), (f64::from(project.tempo), f64::from(project.tempo)));
+        let (mut swing_range, mut longest) = ((late, late), gate);
         for &(_, target, field) in &curves {
             match field {
                 Some(desc) if desc.id == "offset" => offsets = (offsets.0.min(f64::from(desc.min)), offsets.1.max(f64::from(desc.max))),
+                Some(desc) if desc.id == "swing" => swing_range = (0.0, swing),
+                Some(desc) if desc.id == "gate" => longest = longest.max(f64::from(desc.max)),
                 None => {
                     if let Some(scale) = project.automation_scale(target) {
                         tempos = (tempos.0.min(f64::from(scale.min.min(scale.max))), tempos.1.max(f64::from(scale.min.max(scale.max))));
@@ -832,17 +836,6 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let shifts = [offsets.0 * tempos.0, offsets.0 * tempos.1, offsets.1 * tempos.0, offsets.1 * tempos.1].map(|t| t * f64::from(PPQ) / 60_000.0);
         let shifted = (shifts.into_iter().fold(f64::INFINITY, f64::min), shifts.into_iter().fold(f64::NEG_INFINITY, f64::max));
-        // (the clip, and the range of shift, swing and Length it can give a note)
-        let automation: Vec<_> = curves
-            .iter()
-            .map(|&(c, _, field)| match field.map(|d| (d.id, d.max)) {
-                Some(("offset", _)) | None => (c, shifted, (late, late), gate),
-                Some(("swing", _)) => (c, (shift, shift), (0.0, swing), gate),
-                // A shifted chord stretched by Length can still sound at the start of a trimmed clip.
-                Some(("gate", max)) => (c, shifted, (late, late), gate.max(f64::from(max))),
-                Some(_) => (c, (shift, shift), (late, late), gate),
-            })
-            .collect();
         for clip in clips.iter().filter(audible) {
             let ClipSource::Pattern { index } = clip.source else { continue };
             if index == pattern
@@ -874,7 +867,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             let notes = project.patterns.get(index).and_then(|p| p.notes.get(&live.id)).map_or(&[][..], Vec::as_slice);
             // In this pattern's clips the written steps replace the chords, and automation can move them too.
             let steps: &[Note] = if index == pattern { &written } else { &[] };
-            for &(auto, shift_range, swing_range, longest) in &automation {
+            for &(auto, _, _) in &curves {
                 let (lo, hi) = (auto.start.max(clip.start), auto.end().min(clip.end()).min(playback_end));
                 if lo >= hi {
                     continue;
@@ -882,7 +875,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 if notes.iter().chain(steps).filter(|n| !n.muted && !n.slide).any(|n| {
                     // The isolated arp has neutral channel timing, so apply each possible shift before clamping.
                     let onset = |swing, shift: f64| origin + (channel::start(&alone[0], n.start, swing, 0.0) + shift).max(0.0);
-                    let (a, b) = (onset(swing_range.0, shift_range.0), onset(swing_range.1, shift_range.1));
+                    let (a, b) = (onset(swing_range.0, shifted.0), onset(swing_range.1, shifted.1));
                     // A note cut off by the clip's start plays its rest when cut-off notes play.
                     (b >= f64::from(clip.start) || project.play_cut_notes) && a < f64::from(hi) && b + f64::from(n.len.max(1)) * longest > f64::from(lo)
                 }) {
@@ -1752,21 +1745,26 @@ mod tests {
         let curve = run(&mut s, "automation.add", length)["clip"].as_u64().unwrap() as usize;
         s.edit().clips[curve].len = 12;
         refused(&mut s, "automated Length resumes the cut chord");
-        // At 120 BPM the 192-tick stretched chord reaches tick 200 only with the extra 19.2 ticks of shift.
-        let mut s = pitched(&[(0, 48, 60), (0, 48, 64), (0, 48, 67)], json!({"arp": "up"}));
-        s.edit().tempo = 120.0;
-        let id = s.project.channels[s.channel].id;
-        run(&mut s, "playlist.addClip", json!({"start": 0}));
-        run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 200, "len": 96}));
-        run(&mut s, "options.playCutNotes", json!({"on": true}));
-        for setting in ["gate", "offset"] {
-            run(
-                &mut s,
-                "automation.add",
-                json!({"target": {"type": "channel-setting", "channel": id, "setting": setting}, "points": [[0, 1.0]], "place": true}),
-            );
+        // The 192-tick stretched chord reaches the trim only with the extra shift (19.2 ticks) or swing (8 ticks).
+        for (timing, start, trim, after) in [("offset", 0, 200, 212), ("swing", 24, 220, 224)] {
+            let mut s = pitched(&[(start, 48, 60), (start, 48, 64), (start, 48, 67)], json!({"arp": "up", "swing": 0}));
+            s.edit().tempo = 120.0;
+            s.edit().swing = 1.0;
+            let id = s.project.channels[s.channel].id;
+            run(&mut s, "playlist.addClip", json!({"start": 0}));
+            run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": trim, "len": 96}));
+            run(&mut s, "options.playCutNotes", json!({"on": true}));
+            for setting in ["gate", timing] {
+                run(
+                    &mut s,
+                    "automation.add",
+                    json!({"target": {"type": "channel-setting", "channel": id, "setting": setting}, "points": [[0, 1.0]], "place": true}),
+                );
+            }
+            refused(&mut s, timing);
+            run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": after}));
+            run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         }
-        refused(&mut s, "Length and Shift ms together resume the cut chord");
         // A Peak Controller drives Length in pattern mode too, with no curve to show it.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         let id = s.project.channels[s.channel].id;
