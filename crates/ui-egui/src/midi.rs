@@ -124,11 +124,11 @@ fn pressure(message: &[u8]) -> Option<MidiEvent> {
 pub trait MidiInputHost {
     /// The names of the ports that are connected.
     fn ports(&self) -> Vec<String>;
-    /// Closes what is open, then opens the named ports. A name that is not connected is skipped;
-    /// a port that is there but will not open is the error.
-    fn open(&mut self, ports: &BTreeSet<String>) -> Result<(), String>;
+    /// Reconciles the requested inputs. Returns names whose existing connection stayed open
+    /// and any opening error. Disconnected names are skipped.
+    fn open(&mut self, ports: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>);
     /// What arrived on the open ports since the last call, in order, each with the name of the
-    /// port it came in on.
+    /// port it came in on. Discard queued events belonging to closed connections.
     fn poll(&mut self) -> Vec<(Arc<str>, MidiEvent)>;
 }
 

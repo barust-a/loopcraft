@@ -47,6 +47,7 @@ pub(crate) struct State {
     midi: Option<Box<dyn MidiInputHost>>,
     /// The MIDI input ports last handed to the host to open.
     midi_applied: Option<BTreeSet<String>>,
+    pub(super) midi_error: Option<String>,
     midi_out: Option<Box<dyn MidiOutputHost>>,
     /// The MIDI output port last handed to the host to open.
     midi_out_applied: Option<String>,
@@ -105,6 +106,7 @@ impl State {
             said: None,
             midi: None,
             midi_applied: None,
+            midi_error: None,
             midi_out: None,
             midi_out_applied: None,
             system_host: None,
@@ -483,16 +485,10 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         && let Some(midi) = app.settings.midi.as_mut()
     {
         // A port that is switched on but not connected is no error: it is simply not heard.
-        let opened = midi.open(&prefs.midi_inputs);
-        // A port that closed for good sends no release: what it held lets go. When one would not
-        // open, which did is unknown, so they all let go rather than hang.
-        let connected: BTreeSet<String> = midi.ports().into_iter().collect();
-        let open = if opened.is_ok() { prefs.midi_inputs.intersection(&connected).cloned().collect() } else { BTreeSet::new() };
+        let (retained, result) = midi.open(&prefs.midi_inputs);
+        app.settings.midi_error = result.err().map(|e| format!("MIDI input: {e}"));
         app.settings.midi_applied = Some(prefs.midi_inputs.clone());
-        app.release_midi(&open);
-        if let Err(e) = opened {
-            app.status = format!("MIDI input: {e}");
-        }
+        app.release_midi(&retained);
     }
     if app.settings.midi_out_applied.as_ref() != Some(&prefs.midi_output_port)
         && let Some(midi) = app.settings.midi_out.as_mut()
@@ -1670,9 +1666,11 @@ mod tests {
             vec!["Keys".into(), "Pads".into()]
         }
 
-        fn open(&mut self, ports: &BTreeSet<String>) -> Result<(), String> {
-            *self.open.borrow_mut() = ports.clone();
-            if ports.contains("Busy") { Err("Busy: in use".into()) } else { Ok(()) }
+        fn open(&mut self, ports: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>) {
+            let open: BTreeSet<_> = self.ports().into_iter().filter(|name| ports.contains(name)).collect();
+            let retained = self.open.borrow().intersection(&open).cloned().collect();
+            *self.open.borrow_mut() = open;
+            (retained, if ports.contains("Busy") { Err("Busy: in use".into()) } else { Ok(()) })
         }
 
         fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
@@ -1721,7 +1719,7 @@ mod tests {
         // A port that will not open is a message; switched off, a port falls silent; Rescan opens again.
         app.exec("options.set", json!({"midi_inputs": ["Busy"]}));
         sync(&mut app, &ctx);
-        assert!(app.status.contains("MIDI input: Busy"), "{}", app.status);
+        assert!(app.hint_text().0.contains("MIDI input: Busy"));
         app.exec("options.set", json!({"midi_inputs": []}));
         sync(&mut app, &ctx);
         play(&mut app, "Keys", [0x90, 65, 100]);
@@ -1733,6 +1731,20 @@ mod tests {
         sync(&mut app, &ctx);
         assert!(ports.open.borrow().contains("Pads") && listed(&mut app.settings)[2] == ["Keys", "Pads"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_working_input_can_play_while_the_hint_bar_reports_a_busy_port() {
+        let ports = Ports::default();
+        let hosted = ports.clone();
+        let mut rig = crate::rig::Rig::hosted(loopcraft_engine::Session::default(), 1.0 / 60.0, move |app| app.with_midi_input(Box::new(hosted)));
+        rig.run("options.set", json!({"midi_inputs": ["Pads"]}));
+        rig.h.state_mut().exec("options.set", json!({"midi_inputs": ["Busy", "Pads"]}));
+        rig.frames(1);
+        ports.sent.borrow_mut().push(("Pads", [0x90, 60, 100]));
+        rig.frames(1);
+        assert_eq!(rig.app().held.len(), 1);
+        assert!(rig.h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("MIDI input: Busy"))));
     }
 
     #[test]
@@ -1784,11 +1796,17 @@ mod tests {
         play(&mut app, "Pads", [0xB1, 64, 0]);
         assert!(app.held.is_empty() && app.sustained.is_empty() && app.pedal.is_empty());
 
-        // A port that will not open lets every MIDI key go, and says why after it has.
+        // Pads keeps its connection and its release is heard even when Busy fails to open.
         play(&mut app, "Pads", [0x90, 60, 100]);
         app.exec("options.set", json!({"midi_inputs": ["Busy", "Pads"]}));
         sync(&mut app, &ctx);
-        assert!(app.held.is_empty() && app.status.contains("MIDI input: Busy"), "{}", app.status);
+        assert_eq!(keys(&app), BTreeSet::from([60]));
+        play(&mut app, "Pads", [0x80, 60, 0]);
+        assert!(app.held.is_empty());
+        assert!(app.hint_text().0.contains("MIDI input: Busy"));
+        app.exec("options.set", json!({"midi_inputs": ["Pads"]}));
+        sync(&mut app, &ctx);
+        assert!(!app.hint_text().0.contains("MIDI input: Busy"));
 
         // The pitches played again on the typing keyboard come and go as their own.
         for key in [60, 64, 67] {

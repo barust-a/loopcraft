@@ -437,8 +437,8 @@ mod tests {
             vec!["Knobs".into()]
         }
 
-        fn open(&mut self, _: &BTreeSet<String>) -> Result<(), String> {
-            Ok(())
+        fn open(&mut self, _: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>) {
+            (BTreeSet::new(), Ok(()))
         }
 
         fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {

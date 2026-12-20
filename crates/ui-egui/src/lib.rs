@@ -2383,6 +2383,8 @@ impl LoopcraftApp {
         };
         let (message, color) = if !self.status.is_empty() {
             (self.status.as_str(), t::RECORD())
+        } else if let Some(error) = &self.settings.midi_error {
+            (error.as_str(), t::RECORD())
         } else if !self.notice.is_empty() {
             (self.notice.as_str(), t::TEXT())
         } else if !lead.is_empty() {
@@ -4575,8 +4577,8 @@ mod tests {
             vec!["In".into()]
         }
 
-        fn open(&mut self, _: &std::collections::BTreeSet<String>) -> Result<(), String> {
-            Ok(())
+        fn open(&mut self, _: &std::collections::BTreeSet<String>) -> (std::collections::BTreeSet<String>, Result<(), String>) {
+            (Default::default(), Ok(()))
         }
 
         fn poll(&mut self) -> Vec<(Arc<str>, midi::MidiEvent)> {

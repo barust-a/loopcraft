@@ -273,10 +273,9 @@ pub fn chord_name(keys: impl IntoIterator<Item = u8>) -> Option<String> {
 }
 
 /// The chord ([`chord_name`]) the picked `indexes` of `notes` sound together: `None` unless every
-/// one of them that is not muted sounds at one moment, so notes that follow one another name no
-/// chord. Muted notes sound nothing and count for nothing.
+/// selected voice overlaps. Muted notes and slide targets do not start voices.
 pub fn chord_sounding(notes: &[Note], indexes: &[usize]) -> Option<String> {
-    let picked: Vec<&Note> = indexes.iter().filter_map(|i| notes.get(*i)).filter(|n| !n.muted).collect();
+    let picked: Vec<&Note> = indexes.iter().filter_map(|i| notes.get(*i)).filter(|n| !n.muted && !n.slide).collect();
     let from = picked.iter().map(|n| i64::from(n.start)).max()?;
     let to = picked.iter().map(|n| end(n)).min()?;
     if from < to { chord_name(picked.iter().map(|n| n.key)) } else { None }
@@ -1342,6 +1341,9 @@ mod tests {
             Note { start: 48, len: 96, key: 67, ..Note::default() },
         ];
         assert_eq!(chord_sounding(&together, &[0, 1, 2]).as_deref(), Some("C major"));
+        let mut slide = together.clone();
+        slide[2].slide = true;
+        assert_eq!(chord_sounding(&slide, &[0, 1, 2]), None);
         // One after another, they never sound as a triad; nor does a selection past the notes.
         let apart = together.clone().map(|n| Note { len: 24, ..n });
         assert_eq!(chord_sounding(&apart, &[0, 1, 2]), None);
