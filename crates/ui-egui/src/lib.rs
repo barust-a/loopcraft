@@ -701,9 +701,9 @@ pub struct LoopcraftApp {
     held: Vec<(u8, HeldChannel, Option<f64>, Option<f32>)>,
     /// A sounding pitch is released when its last input lets go.
     down: Vec<(u8, NoteSource)>,
-    /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
-    /// sounding.
-    pedal: Vec<u8>,
+    /// The MIDI channels whose sustain pedal is down, by the port it is on, and the keys let go
+    /// while one is, still sounding.
+    pedal: Vec<(Arc<str>, u8)>,
     sustained: Vec<u8>,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
     /// channel of that wheel.
@@ -1826,12 +1826,12 @@ impl LoopcraftApp {
         self.sound(note, on, vel);
     }
 
-    /// The sustain pedal of MIDI channel `channel` went down, or came up: with no pedal down any
-    /// more, the keys they held end.
-    fn pedal(&mut self, channel: u8, down: bool) {
-        self.pedal.retain(|c| *c != channel);
+    /// The sustain pedal of MIDI channel `channel` on `port` went down, or came up: with no pedal
+    /// down any more, the keys they held end.
+    fn pedal(&mut self, port: Arc<str>, channel: u8, down: bool) {
+        self.pedal.retain(|p| *p != (port.clone(), channel));
         if down {
-            self.pedal.push(channel);
+            self.pedal.push((port, channel));
         } else if self.pedal.is_empty() {
             for key in std::mem::take(&mut self.sustained) {
                 self.sound(key, false, None);
@@ -1933,10 +1933,10 @@ impl LoopcraftApp {
                         }
                     }
                     match (route.linked, control.pedal()) {
-                        (false, Some(down)) => self.pedal(control.channel, down),
+                        (false, Some(down)) => self.pedal(port, control.channel, down),
                         (false, None) => bend = control.bend().map(|amount| (amount, control.channel)).or(bend),
                         // Taken by a link, the pedal lets go of what it held and the wheel of its bend.
-                        (true, Some(_)) if self.pedal.contains(&control.channel) => self.pedal(control.channel, false),
+                        (true, Some(_)) if self.pedal.contains(&(port.clone(), control.channel)) => self.pedal(port, control.channel, false),
                         (true, None) if control.bend().is_some() && self.bent.is_some_and(|(_, wheel)| wheel == control.channel) => {
                             bend = bend.or(Some((0.0, control.channel)));
                         }
@@ -2001,15 +2001,18 @@ impl LoopcraftApp {
         }
     }
 
-    /// The MIDI inputs closed (Settings ▸ MIDI opens them again from scratch): the keys and
-    /// sustain pedals they held will send no release, so they let go now. A pitch the typing
-    /// keyboard or another surface still holds keeps sounding.
-    fn release_midi(&mut self) {
-        while let Some((note, source)) = self.down.iter().find(|(_, source)| matches!(source, NoteSource::Midi(..))).cloned() {
+    /// The MIDI inputs reopened (Settings ▸ MIDI) with only the ports in `open`: the keys and
+    /// sustain pedals the others held will send no release, so they let go now. A pitch the typing
+    /// keyboard or a port still open holds keeps sounding.
+    fn release_midi(&mut self, open: &std::collections::BTreeSet<String>) {
+        let closed = |source: &NoteSource| matches!(source, NoteSource::Midi(port, _) if !open.contains(&**port));
+        while let Some((note, source)) = self.down.iter().find(|(_, source)| closed(source)).cloned() {
             self.play_from(source, note, false, None);
         }
-        for channel in self.pedal.clone() {
-            self.pedal(channel, false);
+        for (port, channel) in self.pedal.clone() {
+            if !open.contains(&*port) {
+                self.pedal(port, channel, false);
+            }
         }
     }
 
@@ -4262,7 +4265,7 @@ mod tests {
         advance(&mut app, 1000);
         app.play(60, true, None);
         advance(&mut app, 6000);
-        app.pedal(0, true);
+        app.pedal("Keys".into(), 0, true);
         app.play(60, false, None);
         app.play(64, true, None);
         // Stop between UI frames, while the audio clock has advanced another step.
@@ -4271,7 +4274,7 @@ mod tests {
         advance(&mut app, 0);
         assert_eq!(app.session.project.clips[0].start, 768);
         assert_eq!(notes(&app), [(0, 60, 2 * STEP), (STEP, 64, STEP)]);
-        app.pedal(0, false);
+        app.pedal("Keys".into(), 0, false);
         app.play(64, false, None);
         app.exec("edit.undo", json!({}));
         assert!(notes(&app).is_empty() && app.session.project.clips.is_empty());

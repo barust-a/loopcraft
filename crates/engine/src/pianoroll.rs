@@ -40,6 +40,17 @@ pub const COMMANDS: &[Command] = &[
     cmd("note.staccato", "Staccato", "", "", addressed!(", factor? (0–1, default 0.5)"), staccato),
     cmd("note.chord", "Build chords", "", "", addressed!(", kind (major|minor|dim|aug|sus2|sus4|maj7|min7|dom7|power)"), chord),
     cmd(
+        "note.chordName",
+        "Name the chord",
+        "",
+        "",
+        addressed!(": answers chord, the major or minor triad the unmuted notes sound together (\"C major\"), or null; changes nothing"),
+        |s, p| {
+            let (notes, indexes) = picked(s, p)?;
+            Ok(json!({"chord": chord_sounding(notes, &indexes)}))
+        },
+    ),
+    cmd(
         "note.arpeggiate",
         "Arpeggiate",
         "",
@@ -1294,6 +1305,20 @@ mod tests {
         // 125 + 4 and 125 + 7 both clamp to 127: one note.
         assert_eq!(run(&mut s, "note.chord", json!({"kind": "major", "indexes": [1]}))["indexes"], json!([5]));
         assert_eq!(notes(&s)[5], (48, 24, 127));
+    }
+
+    #[test]
+    fn chord_name_command_names_the_addressed_notes_and_changes_nothing() {
+        let mut s = session(&[(0, 96, 60), (0, 96, 64), (0, 96, 67), (0, 96, 63), (192, 24, 60), (216, 24, 64), (240, 24, 67)]);
+        let (steps, before) = (s.history().0.len(), s.project.clone());
+        let name = |s: &mut Session, indexes: Value| run(s, "note.chordName", json!({"indexes": indexes}))["chord"].clone();
+        assert_eq!(name(&mut s, json!([0, 1, 2])), "C major");
+        assert_eq!(name(&mut s, json!([0, 3, 2])), "C minor");
+        // One after another, or every note of the pattern at once: no triad.
+        assert_eq!(name(&mut s, json!([4, 5, 6])), Value::Null);
+        assert_eq!(run(&mut s, "note.chordName", json!({}))["chord"], Value::Null);
+        assert!(s.execute("note.chordName", &json!({"indexes": [9]})).is_err());
+        assert!(s.history().0.len() == steps && std::sync::Arc::ptr_eq(&before, &s.project), "no undo step, no edit");
     }
 
     #[test]

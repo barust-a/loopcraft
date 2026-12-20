@@ -161,9 +161,14 @@ impl State {
         self.host.as_ref().and_then(|host| host.latency())
     }
 
-    /// What arrived on the MIDI inputs since the last frame.
+    /// What arrived on the MIDI inputs since the last frame, from the ports still switched on: what
+    /// a port queued before it closed would hold keys it can no longer release.
     pub fn midi_events(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
-        self.midi.as_mut().map(|host| host.poll()).unwrap_or_default()
+        let mut events = self.midi.as_mut().map(|host| host.poll()).unwrap_or_default();
+        if let Some(on) = &self.midi_applied {
+            events.retain(|(port, _)| on.contains(&**port));
+        }
+        events
     }
 
     /// Sends one message to the MIDI output port, where there is one.
@@ -478,12 +483,16 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         && let Some(midi) = app.settings.midi.as_mut()
     {
         // A port that is switched on but not connected is no error: it is simply not heard.
-        if let Err(e) = midi.open(&prefs.midi_inputs) {
+        let opened = midi.open(&prefs.midi_inputs);
+        // A port that closed for good sends no release: what it held lets go. When one would not
+        // open, which did is unknown, so they all let go rather than hang.
+        let connected: BTreeSet<String> = midi.ports().into_iter().collect();
+        let open = if opened.is_ok() { prefs.midi_inputs.intersection(&connected).cloned().collect() } else { BTreeSet::new() };
+        app.settings.midi_applied = Some(prefs.midi_inputs.clone());
+        app.release_midi(&open);
+        if let Err(e) = opened {
             app.status = format!("MIDI input: {e}");
         }
-        app.settings.midi_applied = Some(prefs.midi_inputs.clone());
-        // Every connection closed on the way: what they held hears no release.
-        app.release_midi();
     }
     if app.settings.midi_out_applied.as_ref() != Some(&prefs.midi_output_port)
         && let Some(midi) = app.settings.midi_out.as_mut()
@@ -1648,7 +1657,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two ports, "Keys" and "Pads"; a port delivers only while it is open.
+    /// Two ports, "Keys" and "Pads". Like the desktop inbox, what was sent stays queued until
+    /// polled, whether or not its port has closed since.
     #[derive(Clone, Default)]
     struct Ports {
         open: Rc<RefCell<BTreeSet<String>>>,
@@ -1666,13 +1676,7 @@ mod tests {
         }
 
         fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
-            let open = self.open.borrow();
-            self.sent
-                .borrow_mut()
-                .drain(..)
-                .filter(|(port, _)| open.contains(*port))
-                .filter_map(|(port, message)| Some((port.into(), MidiEvent::parse(&message)?)))
-                .collect()
+            self.sent.borrow_mut().drain(..).filter_map(|(port, message)| Some((port.into(), MidiEvent::parse(&message)?))).collect()
         }
     }
 
@@ -1744,21 +1748,47 @@ mod tests {
         let keys = |app: &LoopcraftApp| app.held.iter().map(|h| h.0).collect::<BTreeSet<_>>();
         app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
         sync(&mut app, &ctx);
-        // C–E–G held on Keys, its pedal down, and E on the typing keyboard as well.
+        // C–E–G and the pedal held on Keys, C on Pads too, and E on the typing keyboard as well.
         for key in [60, 64, 67] {
             play(&mut app, "Keys", [0x90, key, 100]);
         }
         play(&mut app, "Keys", [0xB0, 64, 127]);
+        play(&mut app, "Pads", [0x90, 60, 100]);
         app.play_from(crate::NoteSource::Typing, 64, true, None);
         assert_eq!(app.hint_text().0, "C major");
+        // What Keys sent just before it closes is still queued when it does.
+        ports.sent.borrow_mut().extend([("Keys", [0x90, 62, 100]), ("Keys", [0x90, 65, 100])]);
 
-        // Keys switched off sends no releases: its keys and pedal let go, the typed E keeps sounding.
+        // Keys switched off sends no releases: its keys and pedal let go and what it queued is not
+        // heard on the next frame. The C Pads holds and the typed E keep sounding.
         app.exec("options.set", json!({"midi_inputs": ["Pads"]}));
         sync(&mut app, &ctx);
-        assert_eq!(keys(&app), BTreeSet::from([64]));
+        app.midi_input();
+        assert_eq!(keys(&app), BTreeSet::from([60, 64]));
+        assert!(app.pedal.is_empty() && app.sustained.is_empty());
         assert_ne!(app.hint_text().0, "C major");
+        play(&mut app, "Pads", [0x80, 60, 0]);
+        assert_eq!(keys(&app), BTreeSet::from([64]));
         app.play_from(crate::NoteSource::Typing, 64, false, None);
+        assert!(app.held.is_empty() && app.sustained.is_empty());
+
+        // The pedal of a port that stays on keeps holding what Keys let go of as it closed.
+        app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
+        sync(&mut app, &ctx);
+        play(&mut app, "Keys", [0x90, 67, 100]);
+        play(&mut app, "Keys", [0xB0, 64, 127]);
+        play(&mut app, "Pads", [0xB1, 64, 127]);
+        app.exec("options.set", json!({"midi_inputs": ["Pads"]}));
+        sync(&mut app, &ctx);
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[("Pads".into(), 1)][..], &[67][..]));
+        play(&mut app, "Pads", [0xB1, 64, 0]);
         assert!(app.held.is_empty() && app.sustained.is_empty() && app.pedal.is_empty());
+
+        // A port that will not open lets every MIDI key go, and says why after it has.
+        play(&mut app, "Pads", [0x90, 60, 100]);
+        app.exec("options.set", json!({"midi_inputs": ["Busy", "Pads"]}));
+        sync(&mut app, &ctx);
+        assert!(app.held.is_empty() && app.status.contains("MIDI input: Busy"), "{}", app.status);
 
         // The pitches played again on the typing keyboard come and go as their own.
         for key in [60, 64, 67] {
@@ -2102,7 +2132,7 @@ mod tests {
         ports.sent.borrow_mut().extend([("Keys", [0xB0, 10, 0]), ("Keys", [0xB1, 64, 127]), ("Keys", [0xE1, 0x7F, 0x7F])]);
         app.midi_input();
         assert!(app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (0, 10)));
-        assert_eq!((app.pedal.as_slice(), app.bent), (&[1][..], Some((ch, 1))));
+        assert_eq!((app.pedal.as_slice(), app.bent), (&[("Keys".into(), 1)][..], Some((ch, 1))));
 
         // The linked pedal and wheel on MIDI channel 1 move their parameters, and leave the unlinked
         // ones on channel 2 holding and bending.
@@ -2111,7 +2141,7 @@ mod tests {
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE0, 0, 0x40]);
         assert!(app.session.project.channels[ch].volume == 0.0 && app.session.project.tempo < TEMPO_RANGE.1);
-        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[1][..], &[62][..], Some((ch, 1))));
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[("Keys".into(), 1)][..], &[62][..], Some((ch, 1))));
 
         // The pedal learns the volume it is linked to, and with multilink on, tweaked, the volume
         // waits for a controller again. In one poll the pedal moves it, a knob relearns it, and the
@@ -2126,10 +2156,10 @@ mod tests {
         app.exec("options.multilink", json!({"on": false}));
         let linked: Vec<_> = app.session.project.controllers.iter().map(|l| (l.channel, l.cc)).collect();
         assert!(linked.contains(&(0, 11)) && !linked.contains(&(0, 64)), "{linked:?}");
-        assert_eq!((app.pedal.as_slice(), app.session.project.channels[ch].volume), (&[1, 0][..], 1.0));
+        assert_eq!((app.pedal.as_slice(), app.session.project.channels[ch].volume), (&[("Keys".into(), 1), ("Keys".into(), 0)][..], 1.0));
         // One pedal coming up leaves what the other still holds.
         play(&mut app, [0xB1, 64, 0]);
-        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[0][..], &[62][..]));
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[("Keys".into(), 0)][..], &[62][..]));
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE1, 0, 0x40]);
         assert!(app.pedal.is_empty() && app.sustained.is_empty() && app.held.is_empty() && app.bent.is_none());
@@ -2139,7 +2169,7 @@ mod tests {
         app.session.controllers.learning.push_back(gone);
         play(&mut app, [0xB2, 64, 127]);
         assert!(app.session.controllers.learning.is_empty() && !app.session.project.controllers.iter().any(|l| l.channel == 2));
-        assert_eq!(app.pedal, [2]);
+        assert_eq!(app.pedal, [("Keys".into(), 2)]);
         play(&mut app, [0xB2, 64, 0]);
         // Remote control off, they play again.
         app.exec("options.midiRemote", json!({"on": false}));
