@@ -2605,7 +2605,9 @@ impl LoopcraftApp {
         self.menus(&mut menu_ui);
         const ROW_TWO: [(&str, f32); 7] =
             [("volume", 30.0), ("volume.pitch", 39.0), ("seek", 190.0), ("modes", 63.0), ("snap", 92.0), ("patterns", 170.0), ("windows", 195.0)];
-        let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume"], right - menus.right() - 120.0);
+        // Leave room for the hint bar even after the optional groups have given way.
+        let room = right - menus.right() - 120.0;
+        let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume", "windows", "patterns", "snap"], room);
         let mut row = Row::new(menus.right() + 2.0, y2, 33.0, right, away);
         if row.group(&p, "volume") {
             let level = mixer::gain_to_fader(project.mixer.first().map_or(1.0, |m| m.volume));
@@ -4577,7 +4579,7 @@ mod tests {
             vec!["In".into()]
         }
 
-        fn open(&mut self, _: &std::collections::BTreeSet<String>) -> (std::collections::BTreeSet<String>, Result<(), String>) {
+        fn open(&mut self, _: &std::collections::BTreeSet<String>, _: bool) -> (std::collections::BTreeSet<String>, Result<(), String>) {
             (Default::default(), Ok(()))
         }
 

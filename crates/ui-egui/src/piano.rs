@@ -2230,6 +2230,37 @@ mod tests {
     }
 
     #[test]
+    fn narrow_toolbar_shows_held_and_selected_chords_at_large_scale() {
+        let mut h = harness();
+        h.state_mut().exec("options.set", json!({"ui_scale": 1.5}));
+        for key in [60, 64, 67] {
+            h.state_mut().exec("note.add", json!({"start": 0, "key": key, "len": 24}));
+            h.state_mut().play(key, true, None);
+        }
+        h.run_steps(3);
+        let check = |h: &Harness<'_, LoopcraftApp>| {
+            h.get_by_role_and_label(egui::accesskit::Role::Status, "C major");
+            assert!(h.output().shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("C major")
+                    && s.clip_rect.contains(t.pos) && s.clip_rect.contains(t.pos + vec2(t.galley.rows[0].glyphs[6].max_x(), 0.0)))
+            }));
+        };
+        // Resize through the points where whole toolbar groups give way. The harness takes
+        // logical points, so divide the window dimensions by the interface scale.
+        for width in (1024..=1344).step_by(32) {
+            h.set_size(vec2(width as f32, 600.0) / 1.5);
+            h.run_steps(2);
+            check(&h);
+        }
+        for key in [60, 64, 67] {
+            h.state_mut().play(key, false, None);
+        }
+        h.state_mut().piano.selected = vec![0, 1, 2];
+        h.run_steps(2);
+        check(&h);
+    }
+
+    #[test]
     fn a_chord_boxed_with_the_pointer_is_named_while_the_pointer_stays_on_the_grid() {
         let mut h = harness();
         // C, E and G together, and the same three one after another a bar later.

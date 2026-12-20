@@ -437,7 +437,7 @@ mod tests {
             vec!["Knobs".into()]
         }
 
-        fn open(&mut self, _: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>) {
+        fn open(&mut self, _: &BTreeSet<String>, _: bool) -> (BTreeSet<String>, Result<(), String>) {
             (BTreeSet::new(), Ok(()))
         }
 

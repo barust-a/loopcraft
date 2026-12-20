@@ -125,8 +125,8 @@ pub trait MidiInputHost {
     /// The names of the ports that are connected.
     fn ports(&self) -> Vec<String>;
     /// Reconciles the requested inputs. Returns names whose existing connection stayed open
-    /// and any opening error. Disconnected names are skipped.
-    fn open(&mut self, ports: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>);
+    /// and any opening error. When `reopen` is set, close all existing handles first. Disconnected names are skipped.
+    fn open(&mut self, ports: &BTreeSet<String>, reopen: bool) -> (BTreeSet<String>, Result<(), String>);
     /// What arrived on the open ports since the last call, in order, each with the name of the
     /// port it came in on. Discard queued events belonging to closed connections.
     fn poll(&mut self) -> Vec<(Arc<str>, MidiEvent)>;

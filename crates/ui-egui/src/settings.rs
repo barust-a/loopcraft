@@ -485,7 +485,7 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         && let Some(midi) = app.settings.midi.as_mut()
     {
         // A port that is switched on but not connected is no error: it is simply not heard.
-        let (retained, result) = midi.open(&prefs.midi_inputs);
+        let (retained, result) = midi.open(&prefs.midi_inputs, app.settings.midi_applied.is_none());
         app.settings.midi_error = result.err().map(|e| format!("MIDI input: {e}"));
         app.settings.midi_applied = Some(prefs.midi_inputs.clone());
         app.release_midi(&retained);
@@ -1666,9 +1666,9 @@ mod tests {
             vec!["Keys".into(), "Pads".into()]
         }
 
-        fn open(&mut self, ports: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>) {
+        fn open(&mut self, ports: &BTreeSet<String>, reopen: bool) -> (BTreeSet<String>, Result<(), String>) {
             let open: BTreeSet<_> = self.ports().into_iter().filter(|name| ports.contains(name)).collect();
-            let retained = self.open.borrow().intersection(&open).cloned().collect();
+            let retained = if reopen { BTreeSet::new() } else { self.open.borrow().intersection(&open).cloned().collect() };
             *self.open.borrow_mut() = open;
             (retained, if ports.contains("Busy") { Err("Busy: in use".into()) } else { Ok(()) })
         }
@@ -1726,9 +1726,18 @@ mod tests {
         assert!(app.held.is_empty() && ports.open.borrow().is_empty());
         app.exec("options.set", json!({"midi_inputs": ["Pads"]}));
         sync(&mut app, &ctx);
-        ports.open.borrow_mut().clear();
+        for key in [60, 64, 67] {
+            play(&mut app, "Pads", [0x90, key, 100]);
+        }
+        assert_eq!(app.hint_text().2.as_deref(), Some("C major"));
+        // Reconnecting under the same name and ID can leave a handle with missed note-offs.
         app.settings.rescan();
         sync(&mut app, &ctx);
+        assert!(app.held.is_empty() && app.hint_text().2.is_none());
+        play(&mut app, "Pads", [0x90, 60, 100]);
+        assert_eq!(app.held.len(), 1);
+        play(&mut app, "Pads", [0x80, 60, 0]);
+        assert!(app.held.is_empty());
         assert!(ports.open.borrow().contains("Pads") && listed(&mut app.settings)[2] == ["Keys", "Pads"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

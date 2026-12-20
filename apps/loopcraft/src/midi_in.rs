@@ -87,8 +87,8 @@ impl MidiInputHost for MidirIn {
         client().map(|c| c.ports().iter().filter_map(|port| c.port_name(port).ok()).collect()).unwrap_or_default()
     }
 
-    fn open(&mut self, ports: &BTreeSet<String>) -> (BTreeSet<String>, Result<(), String>) {
-        self.open.retain(|name, _| ports.contains(name.as_ref()));
+    fn open(&mut self, ports: &BTreeSet<String>, reopen: bool) -> (BTreeSet<String>, Result<(), String>) {
+        self.open.retain(|name, _| !reopen && ports.contains(name.as_ref()));
         if ports.is_empty() {
             return (BTreeSet::new(), Ok(()));
         }
