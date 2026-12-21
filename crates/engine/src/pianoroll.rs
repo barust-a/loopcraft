@@ -696,6 +696,10 @@ fn unchanged_without_arp(on: &[Channel], off: &[Channel], ch: usize, id: u32, no
 /// (a key range, a layer, the cap on echoes, swing), nothing changes and the error says so.
 fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     let (ch, pattern) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    // Playback has already scheduled the steps of a chord it started, which the written notes would play again.
+    if s.with_renderer(|r| r.playing) {
+        return Err(bad("stop playback to write the arpeggio: the steps it is playing would sound twice".into()));
+    }
     let project = &s.project;
     let live = project.channels.get(ch).ok_or_else(|| missing("channel", ch))?;
     let score = project.patterns.get(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.get(&live.id).map_or(&[][..], Vec::as_slice);
@@ -800,8 +804,19 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         let loops =
             markers.iter().filter(|m| m.kind == MarkerKind::Loop).map(|m| (markers.iter().map(|o| o.tick).filter(|t| *t < m.tick).max().unwrap_or(0), m.tick));
         // Playback can enter a loop from the song start before repeating from the loop start.
-        let windows: Vec<_> = std::iter::once((0, end)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b), (a, b)])).collect();
+        let mut windows: Vec<_> = std::iter::once((0, end)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b), (a, b)])).collect();
         let playback_end = windows.iter().map(|&(_, b)| b).max().unwrap_or(end);
+        // Jump, Skip, Pause and Stop markers leave the song where they act and land it elsewhere:
+        // no arpeggio may cross either point.
+        let bars = project.bars_for(markers);
+        let next = |t: Tick| markers.iter().map(|o| o.tick).filter(|o| *o > t).min().unwrap_or(end);
+        let cuts = markers.iter().flat_map(|m| match m.kind {
+            MarkerKind::Jump => [project.jumps.next(&bars, f64::from(m.tick)) as Tick, m.to],
+            MarkerKind::Skip => [m.tick, next(m.tick)],
+            MarkerKind::Pause | MarkerKind::Stop => [m.tick; 2],
+            _ => [0; 2],
+        });
+        windows.extend(cuts.filter(|c| (1..end).contains(c)).flat_map(|c| [(0, c), (c, end)]));
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
         // Between consecutive clip edges the same settings are automated. Overlapping curves for
         // one setting extend its active interval, but contribute the same conservative range.
@@ -813,6 +828,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             let field = match *target {
                 Target::ChannelSetting { channel, setting } if channel == live.id => {
                     let Some(field) = ChannelSettings::FIELDS.get(setting) else { continue };
+                    // Swing Mix scales the project's swing: with none it moves nothing.
+                    if field.desc.id == "swing" && swing == 0.0 {
+                        continue;
+                    }
                     Some(&field.desc)
                 }
                 Target::Tempo => None,
@@ -1810,6 +1829,28 @@ mod tests {
             run(&mut s, "playlist.setClip", json!({"clip": curve, "start": 0, "len": len}));
         }
         refused(&mut s, "Length and Swing Mix read by the block that crosses the clip's start");
+        // Without project swing, a Swing Mix curve just before the clip moves nothing.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        s.edit().swing = 0.0;
+        let id = s.project.channels[s.channel].id;
+        run(&mut s, "playlist.addClip", json!({"start": 192}));
+        let curve = json!({"target": {"type": "channel-setting", "channel": id, "setting": "swing"}, "points": [[0, 1.0]], "place": true});
+        let curve = run(&mut s, "automation.add", curve)["clip"].as_u64().unwrap() as usize;
+        run(&mut s, "playlist.setClip", json!({"clip": curve, "start": 0, "len": 96}));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        // A Skip marker passes over the chord, but not the steps after the next marker.
+        let mut s = pitched(&[(24, 96, 60), (24, 96, 64), (24, 96, 67)], json!({"arp": "up"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        for (tick, kind) in [(12, MarkerKind::Skip), (48, MarkerKind::Plain)] {
+            s.edit().markers.push(loopcraft_project::Marker { tick, kind, ..Default::default() });
+        }
+        refused(&mut s, "a Skip marker skips the chord but not its written steps");
+        // Playback has scheduled the steps of the chord it started.
+        let mut s = pitched(&triad, json!({"arp": "up"}));
+        s.with_renderer(|r| r.playing = true);
+        refused(&mut s, "playing");
+        s.with_renderer(|r| r.playing = false);
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         // A Peak Controller drives Length in pattern mode too, with no curve to show it.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         let id = s.project.channels[s.channel].id;
