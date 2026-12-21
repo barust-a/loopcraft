@@ -2350,10 +2350,13 @@ impl LoopcraftApp {
         }
     }
 
-    /// The hint bar leads with the held or selected chord, alongside the active message.
-    fn hint_bar(&self, p: &egui::Painter, well: Rect, (text, color, chord): (String, egui::Color32, Option<String>)) {
-        widgets::sunken(p, well, 5.0, t::INSET());
-        widgets::label(p, well.shrink2(vec2(8.0, 0.0)), &text, 12.5, color);
+    /// The hint bar leads with the held or selected chord, alongside the active message. Drawn
+    /// when `shown`; its chord status is there either way.
+    fn hint_bar(&self, p: &egui::Painter, well: Rect, (text, color, chord): (String, egui::Color32, Option<String>), shown: bool) {
+        if shown {
+            widgets::sunken(p, well, 5.0, t::INSET());
+            widgets::label(p, well.shrink2(vec2(8.0, 0.0)), &text, 12.5, color);
+        }
         // The chord is told to a screen reader as it changes, wherever the keyboard is: a status
         // that is always there, so that what it says next is heard.
         p.ctx().accesskit_node_builder(egui::Id::unique("hint.chord"), |node| {
@@ -2710,13 +2713,16 @@ impl LoopcraftApp {
         }
         row.close(&p);
         let well = Rect::from_min_max(pos2(row.x + 7.0, y2 + 1.0), pos2(right, y2 + 33.0));
-        if well.width() > 60.0 {
-            // An error may run past the well: its tooltip reads in full what the bar says.
-            let error = (!self.status.is_empty() || self.settings.midi_error.is_some()).then(|| hint.0.clone());
-            self.hint_bar(&p, well, hint);
-            if let Some(error) = error {
-                ui.interact(well, egui::Id::unique("hint.status"), Sense::hover()).on_hover_text(error);
-            }
+        let fits = well.width() >= named.max(61.0);
+        // Too narrow at a large interface scale: a chord is named over the project panel's text
+        // instead, its settings key left free. Without one the bar is left out.
+        let well = if fits { well } else { Rect::from_min_max(panel.min, pos2(panel.right() - 30.0, panel.bottom())).shrink(2.0) };
+        let shown = fits || hint.2.is_some();
+        // An error may run past the well: its tooltip reads in full what the bar says.
+        let error = (shown && (!self.status.is_empty() || self.settings.midi_error.is_some())).then(|| hint.0.clone());
+        self.hint_bar(&p, well, hint, shown);
+        if let Some(error) = error {
+            ui.interact(well, egui::Id::unique("hint.status"), Sense::hover()).on_hover_text(error);
         }
     }
 

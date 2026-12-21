@@ -2249,14 +2249,19 @@ mod tests {
             h.run_steps(2);
             assert_ne!(h.state().session.view.snap, was, "Main Snap changes from the toolbar");
         };
-        for scale in [1.5, 2.0] {
+        // Up to the largest scale: past where the bottom row has room for the chord at all.
+        for scale in [1.5, 2.0, 2.25, 2.5] {
             h.state_mut().exec("options.set", json!({"ui_scale": scale}));
+            // Settled first: a change of scale keeps the window's pixels, so shrinks its points.
+            h.run_steps(2);
             // Resize through the points where whole toolbar groups give way, from the smallest
-            // window up. The harness takes pixels; the interface scale makes the points fewer.
+            // window up. The harness takes points: a window so many pixels wide is that many over
+            // the scale.
             for width in (1024..=1344).step_by(32) {
-                h.set_size(vec2(width as f32, 600.0));
+                h.set_size(vec2(width as f32, 600.0) / scale);
                 h.state_mut().piano.selected.clear();
                 h.run_steps(2);
+                assert!((h.ctx.content_rect().width() * h.ctx.pixels_per_point() - width as f32).abs() < 1.0);
                 snap(&mut h);
                 for key in [60, 64, 67] {
                     h.state_mut().play(key, true, None);
