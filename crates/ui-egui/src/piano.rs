@@ -2230,14 +2230,11 @@ mod tests {
     }
 
     #[test]
-    fn narrow_toolbar_shows_held_and_selected_chords_at_large_scale() {
+    fn narrow_toolbar_shows_held_and_selected_chords_and_snap_at_large_scale() {
         let mut h = harness();
-        h.state_mut().exec("options.set", json!({"ui_scale": 1.5}));
         for key in [60, 64, 67] {
             h.state_mut().exec("note.add", json!({"start": 0, "key": key, "len": 24}));
-            h.state_mut().play(key, true, None);
         }
-        h.run_steps(3);
         let check = |h: &Harness<'_, LoopcraftApp>| {
             h.get_by_role_and_label(egui::accesskit::Role::Status, "C major");
             assert!(h.output().shapes.iter().any(|s| {
@@ -2245,19 +2242,37 @@ mod tests {
                     && s.clip_rect.contains(t.pos) && s.clip_rect.contains(t.pos + vec2(t.galley.rows[0].glyphs[6].max_x(), 0.0)))
             }));
         };
-        // Resize through the points where whole toolbar groups give way. The harness takes
-        // logical points, so divide the window dimensions by the interface scale.
-        for width in (1024..=1344).step_by(32) {
-            h.set_size(vec2(width as f32, 600.0) / 1.5);
+        // Main Snap is set only on the toolbar: it stays there, chord or none, and still clicks on.
+        let snap = |h: &mut Harness<'_, LoopcraftApp>| {
+            let was = h.state().session.view.snap;
+            click_at(h, rect_of(h, "snap").center(), Modifiers::NONE);
             h.run_steps(2);
-            check(&h);
+            assert_ne!(h.state().session.view.snap, was, "Main Snap changes from the toolbar");
+        };
+        for scale in [1.5, 2.0] {
+            h.state_mut().exec("options.set", json!({"ui_scale": scale}));
+            // Resize through the points where whole toolbar groups give way, from the smallest
+            // window up. The harness takes pixels; the interface scale makes the points fewer.
+            for width in (1024..=1344).step_by(32) {
+                h.set_size(vec2(width as f32, 600.0));
+                h.state_mut().piano.selected.clear();
+                h.run_steps(2);
+                snap(&mut h);
+                for key in [60, 64, 67] {
+                    h.state_mut().play(key, true, None);
+                }
+                h.run_steps(2);
+                check(&h);
+                snap(&mut h);
+                for key in [60, 64, 67] {
+                    h.state_mut().play(key, false, None);
+                }
+                h.state_mut().piano.selected = vec![0, 1, 2];
+                h.run_steps(2);
+                check(&h);
+                snap(&mut h);
+            }
         }
-        for key in [60, 64, 67] {
-            h.state_mut().play(key, false, None);
-        }
-        h.state_mut().piano.selected = vec![0, 1, 2];
-        h.run_steps(2);
-        check(&h);
     }
 
     #[test]

@@ -1670,7 +1670,7 @@ mod tests {
             let open: BTreeSet<_> = self.ports().into_iter().filter(|name| ports.contains(name)).collect();
             let retained = if reopen { BTreeSet::new() } else { self.open.borrow().intersection(&open).cloned().collect() };
             *self.open.borrow_mut() = open;
-            (retained, if ports.contains("Busy") { Err("Busy: in use".into()) } else { Ok(()) })
+            (retained, ports.iter().find(|name| name.starts_with("Busy")).map_or(Ok(()), |name| Err(format!("{name}: in use"))))
         }
 
         fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
@@ -1754,6 +1754,31 @@ mod tests {
         rig.frames(1);
         assert_eq!(rig.app().held.len(), 1);
         assert!(rig.h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("MIDI input: Busy"))));
+    }
+
+    #[test]
+    fn a_long_midi_error_clipped_behind_a_chord_reads_in_full_on_hover() {
+        let ports = Ports::default();
+        let hosted = ports.clone();
+        let mut rig = crate::rig::Rig::hosted(loopcraft_engine::Session::default(), 1.0 / 60.0, move |app| app.with_midi_input(Box::new(hosted)));
+        let long = format!("Busy {} Controller Port 7", "Very Long Name ".repeat(8));
+        rig.run("options.set", json!({"midi_inputs": [long.as_str(), "Pads"]}));
+        rig.frames(1);
+        for key in [60, 64, 67] {
+            ports.sent.borrow_mut().push(("Pads", [0x90, key, 100]));
+        }
+        rig.frames(2);
+        let error = format!("C major · MIDI input: {long}: in use");
+        let bar = rig.h.output().shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == error => Some((text.pos.x + text.galley.size().x, shape.clip_rect)),
+            _ => None,
+        });
+        let Some((end, clip)) = bar else { panic!("the hint bar says {error}") };
+        assert!(clip.max.x < end, "the bar cuts the error off");
+        rig.h.event(egui::Event::PointerMoved(clip.center()));
+        rig.frames(60);
+        let tips = rig.h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == error)).count();
+        assert_eq!(tips, 2, "the bar and its tooltip both say the whole error");
     }
 
     #[test]

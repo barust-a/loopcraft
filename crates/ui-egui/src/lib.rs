@@ -2351,9 +2351,8 @@ impl LoopcraftApp {
     }
 
     /// The hint bar leads with the held or selected chord, alongside the active message.
-    fn hint_bar(&self, p: &egui::Painter, well: Rect) {
+    fn hint_bar(&self, p: &egui::Painter, well: Rect, (text, color, chord): (String, egui::Color32, Option<String>)) {
         widgets::sunken(p, well, 5.0, t::INSET());
-        let (text, color, chord) = self.hint_text();
         widgets::label(p, well.shrink2(vec2(8.0, 0.0)), &text, 12.5, color);
         // The chord is told to a screen reader as it changes, wherever the keyboard is: a status
         // that is always there, so that what it says next is heard.
@@ -2605,9 +2604,11 @@ impl LoopcraftApp {
         self.menus(&mut menu_ui);
         const ROW_TWO: [(&str, f32); 7] =
             [("volume", 30.0), ("volume.pitch", 39.0), ("seek", 190.0), ("modes", 63.0), ("snap", 92.0), ("patterns", 170.0), ("windows", 195.0)];
-        // Leave room for the hint bar even after the optional groups have given way.
-        let room = right - menus.right() - 120.0;
-        let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume", "windows", "patterns", "snap"], room);
+        // Leave the hint bar room for the chord it names, else for its smallest well.
+        let hint = self.hint_text();
+        let named = hint.2.as_ref().map_or(0.0, |chord| p.layout_no_wrap(chord.clone(), t::font(12.5), hint.1).size().x + 16.0);
+        let room = right - menus.right() - 7.0 - named.max(61.0);
+        let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume", "windows", "patterns"], room);
         let mut row = Row::new(menus.right() + 2.0, y2, 33.0, right, away);
         if row.group(&p, "volume") {
             let level = mixer::gain_to_fader(project.mixer.first().map_or(1.0, |m| m.volume));
@@ -2710,9 +2711,11 @@ impl LoopcraftApp {
         row.close(&p);
         let well = Rect::from_min_max(pos2(row.x + 7.0, y2 + 1.0), pos2(right, y2 + 33.0));
         if well.width() > 60.0 {
-            self.hint_bar(&p, well);
-            if !self.status.is_empty() {
-                ui.interact(well, egui::Id::unique("hint.status"), Sense::hover()).on_hover_text(&self.status);
+            // An error may run past the well: its tooltip reads in full what the bar says.
+            let error = (!self.status.is_empty() || self.settings.midi_error.is_some()).then(|| hint.0.clone());
+            self.hint_bar(&p, well, hint);
+            if let Some(error) = error {
+                ui.interact(well, egui::Id::unique("hint.status"), Sense::hover()).on_hover_text(error);
             }
         }
     }

@@ -125,8 +125,8 @@ the size of the app window. Drag the divider between them to resize the column.
   the menus, snap, the pattern selector and the window buttons. The top row leaves out, in this
   order, the output monitor, the quick actions, undo and redo, the recording switches and the
   song position; the bottom row the song position slider, typing keyboard and step edit, and the
-  master volume. At larger interface scales, the window shortcuts, pattern selector and snap
-  can also give way to keep the chord name visible. The piano roll's tools that do not fit its title bar
+  master volume. At larger interface scales, the window shortcuts and then the pattern selector
+  also give way to keep the hint bar wide enough for the chord name. The piano roll's tools that do not fit its title bar
   go on in a row under it.
 - **View ▸ Close all windows** is <kbd>F12</kbd>; plugin windows alone close with
   <kbd>Alt</kbd>+<kbd>F12</kbd>.
