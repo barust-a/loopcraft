@@ -249,6 +249,9 @@ const MAX_NAME: usize = 256;
 /// The last input channel that can be chosen, and the furthest a take can be moved, in milliseconds.
 const MAX_INPUT_CHANNEL: u32 = 63;
 pub const MAX_OFFSET_MS: f64 = 500.0;
+/// The largest audio buffer and the lowest sample rate the output can be set to.
+pub(crate) const MAX_BUFFER: u32 = 8192;
+pub(crate) const MIN_RATE: u32 = 8000;
 /// Most MIDI input ports remembered.
 const MAX_PORTS: usize = 64;
 const MODIFIERS: [&str; 3] = ["Ctrl", "Shift", "Alt"];
@@ -613,8 +616,8 @@ impl Prefs {
             }
         }
         self.version = self.version.max(PREFS_VERSION);
-        self.buffer_size = or_default(self.buffer_size, 16, 8192);
-        self.sample_rate = or_default(self.sample_rate, 8000, 192_000);
+        self.buffer_size = or_default(self.buffer_size, 16, MAX_BUFFER);
+        self.sample_rate = or_default(self.sample_rate, MIN_RATE, 192_000);
         self.input_channel = self.input_channel.min(MAX_INPUT_CHANNEL);
         self.record_offset_ms = finite(self.record_offset_ms, 0.0, -MAX_OFFSET_MS, MAX_OFFSET_MS);
         self.monitor_track = self.monitor_track.min(loopcraft_project::MAX_INSERTS as u32);

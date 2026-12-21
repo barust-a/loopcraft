@@ -854,7 +854,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let shifts = [offsets.0 * tempos.0, offsets.0 * tempos.1, offsets.1 * tempos.0, offsets.1 * tempos.1].map(|t| t * f64::from(PPQ) / 60_000.0);
             let shifted = (shifts.into_iter().fold(f64::INFINITY, f64::min), shifts.into_iter().fold(f64::NEG_INFINITY, f64::max));
-            spans.push((lo, hi.min(playback_end), swing_range, shifted, longest));
+            // Automation is read where each audio block starts, so its values last up to a block past its end.
+            // shortcut: a device default buffer longer than the largest settable one is not covered, pass the opened block size if that matters.
+            let block = f64::from(crate::prefs::MAX_BUFFER) / f64::from(crate::prefs::MIN_RATE) * tempos.1 * f64::from(PPQ) / 60.0;
+            spans.push((lo, hi.min(playback_end).saturating_add(block.ceil() as Tick), swing_range, shifted, longest));
         }
         for clip in clips.iter().filter(audible) {
             let ClipSource::Pattern { index } = clip.source else { continue };
@@ -887,8 +890,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             let notes = project.patterns.get(index).and_then(|p| p.notes.get(&live.id)).map_or(&[][..], Vec::as_slice);
             // In this pattern's clips the written steps replace the chords, and automation can move them too.
             let steps: &[Note] = if index == pattern { &written } else { &[] };
-            let first = spans.partition_point(|&(_, end, ..)| end <= clip.start);
-            for &(lo, hi, swing_range, shifted, longest) in spans[first..].iter().take_while(|&&(start, ..)| start < clip.end()) {
+            for &(lo, hi, swing_range, shifted, longest) in spans.iter().take_while(|&&(start, ..)| start < clip.end()) {
                 let (lo, hi) = (lo.max(clip.start), hi.min(clip.end()));
                 if lo >= hi {
                     continue;
@@ -1794,6 +1796,20 @@ mod tests {
                 }
             }
         }
+        // Automation ending at the clip's start still plays in the audio block that crosses it.
+        let mut s = pitched(&[(24, 48, 60), (24, 48, 64), (24, 48, 67)], json!({"arp": "up", "swing": 0}));
+        s.edit().tempo = 120.0;
+        s.edit().swing = 1.0;
+        let id = s.project.channels[s.channel].id;
+        run(&mut s, "playlist.addClip", json!({"start": 12}));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 220, "len": 96}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        for (setting, len) in [("gate", 24), ("swing", 12)] {
+            let curve = json!({"target": {"type": "channel-setting", "channel": id, "setting": setting}, "points": [[0, 1.0]], "place": true});
+            let curve = run(&mut s, "automation.add", curve)["clip"].as_u64().unwrap() as usize;
+            run(&mut s, "playlist.setClip", json!({"clip": curve, "start": 0, "len": len}));
+        }
+        refused(&mut s, "Length and Swing Mix read by the block that crosses the clip's start");
         // A Peak Controller drives Length in pattern mode too, with no curve to show it.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         let id = s.project.channels[s.channel].id;
