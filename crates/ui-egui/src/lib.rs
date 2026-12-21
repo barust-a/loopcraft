@@ -1820,8 +1820,13 @@ impl LoopcraftApp {
         if steps {
             (note["start"], note["live"]) = (json!(start), json!(true));
         }
-        if self.session.song_mode
-            && let Some((next, boundary)) = self.session.with_renderer(|r| r.song_recording_boundary())
+        // A pattern loops over its own length, from its start; steps past its end the engine wraps itself.
+        let boundary = if self.session.song_mode {
+            self.session.with_renderer(|r| r.song_recording_boundary())
+        } else {
+            Some((Some(0), self.session.project.pattern_len(self.session.pattern))).filter(|_| !steps)
+        };
+        if let Some((next, boundary)) = boundary
             && start < f64::from(boundary)
             && begin >= boundary
         {
@@ -4264,6 +4269,28 @@ mod tests {
         app.play(43, true, Some(0.5));
         app.play(43, false, None);
         assert_eq!(notes(&app), first);
+    }
+
+    #[test]
+    fn a_note_snapped_to_the_pattern_end_stays_inside_the_pattern() {
+        // Struck at tick 380 of 384: with Loop record it lands on the next lap's start, else (or
+        // stopped before the wrap) on the last grid position. The pattern stays one bar.
+        for (loop_record, frames, at) in [(true, 3000, 0), (false, 3000, 360), (true, 250, 360)] {
+            let (mut app, _dir) = app("pattern-end");
+            app.exec("options.loopRecord", json!({"on": loop_record}));
+            app.exec("transport.record", json!({}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 0);
+            advance(&mut app, 95000);
+            app.play(62, true, None);
+            advance(&mut app, 500);
+            app.play(62, false, None);
+            advance(&mut app, frames);
+            app.exec("transport.stop", json!({}));
+            advance(&mut app, 0);
+            assert_eq!(notes(&app), [(at, 62, STEP)], "loop record {loop_record}, {frames} frames");
+            assert_eq!(app.session.project.pattern_len(0), 384);
+        }
     }
 
     #[test]
