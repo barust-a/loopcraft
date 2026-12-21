@@ -807,7 +807,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         let mut windows: Vec<_> = std::iter::once((0, end)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b), (a, b)])).collect();
         let playback_end = windows.iter().map(|&(_, b)| b).max().unwrap_or(end);
         // Jump, Skip, Pause and Stop markers leave the song where they act and land it elsewhere:
-        // no arpeggio may cross either point.
+        // no arpeggio may cross either point, including inside a loop that plays past End.
         let bars = project.bars_for(markers);
         let next = |t: Tick| markers.iter().map(|o| o.tick).filter(|o| *o > t).min().unwrap_or(end);
         let cuts = markers.iter().flat_map(|m| match m.kind {
@@ -816,7 +816,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             MarkerKind::Pause | MarkerKind::Stop => [m.tick; 2],
             _ => [0; 2],
         });
-        windows.extend(cuts.filter(|c| (1..end).contains(c)).flat_map(|c| [(0, c), (c, end)]));
+        windows.extend(cuts.filter(|c| (1..playback_end).contains(c)).flat_map(|c| [(0, c), (c, playback_end)]));
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
         // Between consecutive clip edges the same settings are automated. Overlapping curves for
         // one setting extend its active interval, but contribute the same conservative range.
@@ -1845,6 +1845,14 @@ mod tests {
             s.edit().markers.push(loopcraft_project::Marker { tick, kind, ..Default::default() });
         }
         refused(&mut s, "a Skip marker skips the chord but not its written steps");
+        // The song loop plays past End, where the Skip still acts.
+        let mut s = pitched(&[(48, 96, 60), (48, 96, 64), (48, 96, 67)], json!({"arp": "up"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        for (tick, kind) in [(12, MarkerKind::End), (24, MarkerKind::Skip), (72, MarkerKind::Plain)] {
+            s.edit().markers.push(loopcraft_project::Marker { tick, kind, ..Default::default() });
+        }
+        s.loop_range = Some((0, 192));
+        refused(&mut s, "a Skip in the song loop past End skips the chord but not its written steps");
         // Playback has scheduled the steps of the chord it started.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         s.with_renderer(|r| r.playing = true);

@@ -141,7 +141,7 @@ Drag a knob to change it; click a box for its next choice, right-click for the p
 | Key low, Key high | The keys the channel answers to |
 | Fixed vel | Plays every note at this velocity. 0 is off |
 
-To edit an arpeggio note by note, choose **Write arpeggio to piano roll** in the row menu
+To edit an arpeggio note by note, stop playback, then choose **Write arpeggio to piano roll** in the row menu
 (`pianoRoll.writeArpeggio`). It writes what the arpeggiator plays of the channel's chords in the
 current pattern into its piano roll and switches **Arp** off so the notes play once. The other
 settings (Length, Transpose, Echoes) still apply to the written notes, and a pattern that follows
