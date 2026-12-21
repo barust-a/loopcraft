@@ -265,6 +265,11 @@ the value instead of moving on:
 | <kbd>Home</kbd>, <kbd>End</kbd> | The lowest and highest value |
 | <kbd>Delete</kbd> | The default value (what a double-click gives) |
 
+The mouse wheel turns a knob or a fader (and the tempo) under the pointer too: each notch up or
+down is two of those steps, and what the control sits on does not scroll. **Options ▸ General
+settings ▸ Wheel turns knobs** switches this off, so the wheel only scrolls; the drop-down beside
+it sets the sensitivity, from a quarter of a notch's move to four times it.
+
 <kbd>F6</kbd> alone is the channel rack's shortcut. Take it off that command in **Options ▸
 Keyboard shortcuts** and <kbd>F6</kbd> and <kbd>Shift</kbd>+<kbd>F6</kbd> move between panels too.
 

@@ -30,7 +30,7 @@ pub const COMMANDS: &[Command] = &[
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
          buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
-         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
+         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         wheel_controls (the mouse wheel over a knob or slider turns it), wheel_sensitivity (0.25–4: how far a notch turns it), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
     no_history(cmd(
@@ -197,6 +197,10 @@ pub struct Prefs {
     /// A double-click on a pattern opens it in the piano roll even when it is only steps, which
     /// otherwise open in the channel rack.
     pub always_piano_roll: bool,
+    /// The mouse wheel over a knob or slider turns it, instead of scrolling what it is on.
+    pub wheel_controls: bool,
+    /// How far a notch of the wheel turns a knob or slider, as a multiple of [`WHEEL_NOTCH`].
+    pub wheel_sensitivity: f64,
     /// Lettering and the outlines of controls stand out more from what they are on; `None`
     /// follows the system's high-contrast setting.
     pub high_contrast: Option<bool>,
@@ -239,6 +243,8 @@ impl Default for Prefs {
             reopen_last: false,
             show_welcome: true,
             always_piano_roll: false,
+            wheel_controls: true,
+            wheel_sensitivity: 1.0,
             high_contrast: None,
             reduce_motion: None,
         }
@@ -634,6 +640,7 @@ impl Prefs {
         self.ui_scale = self.ui_scale.filter(|scale| scale.is_finite()).map(|scale| scale.clamp(0.5, 2.5));
         self.autosave_secs = self.autosave_secs.clamp(5, 3600);
         self.default_tempo = finite(self.default_tempo, defaults.default_tempo, 10.0, 522.0);
+        self.wheel_sensitivity = finite(self.wheel_sensitivity, defaults.wheel_sensitivity, 0.25, 4.0);
         self.midi_rack_preview = self.midi_rack_preview.min(16);
         self.controllers.timecode_fps = loopcraft_midi::sync::Rate::of(self.controllers.timecode_fps).fps();
         for name in [&mut self.output_device, &mut self.input_device, &mut self.midi_output_port] {
@@ -814,6 +821,15 @@ pub fn reopen() -> Option<String> {
 /// Whether a double-click on a pattern always opens the piano roll, steps or not (Settings ▸ General).
 pub fn always_piano_roll() -> bool {
     with(|prefs| prefs.always_piano_roll)
+}
+
+/// The pixels of drag a notch of the mouse wheel is worth at a sensitivity of 1: two arrow keys.
+pub const WHEEL_NOTCH: f32 = 4.0;
+
+/// How far a notch of the mouse wheel over a knob or slider moves it, as a drag of so many pixels
+/// up; `None` when the wheel only scrolls (Settings ▸ General).
+pub fn wheel_controls() -> Option<f32> {
+    with(|prefs| prefs.wheel_controls.then_some(WHEEL_NOTCH * prefs.wheel_sensitivity as f32))
 }
 
 /// Whether the app starts on the welcome window: when it `opened` no project (none was named, and
@@ -1491,7 +1507,7 @@ pub(crate) mod tests {
             "midi_clock_in": true, "midi_timecode": true, "timecode_fps": 30,
         });
         let installed = json!({"plugin_folders": [], "favorite_installed": ["clap:c:/p/keys.clap:keys"], "hidden_installed": []});
-        for more in [recording, midi, installed, json!({"always_piano_roll": true})] {
+        for more in [recording, midi, installed, json!({"always_piano_roll": true, "wheel_controls": false, "wheel_sensitivity": 0.5})] {
             wanted.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         }
         assert_eq!(s.execute("options.set", &wanted).unwrap(), wanted);
@@ -1534,6 +1550,12 @@ pub(crate) mod tests {
             (&json!(-MAX_OFFSET_MS), &json!(63), &json!(126), &json!(16), &json!(4))
         );
         assert_eq!(next.execute("options.set", &json!({"precount_bars": 0})).unwrap()["precount_bars"], 1);
+        for (asked, kept) in [(100.0, 4.0), (0.0, 0.25), (2.0, 2.0)] {
+            assert_eq!(next.execute("options.set", &json!({"wheel_controls": true, "wheel_sensitivity": asked})).unwrap()["wheel_sensitivity"], kept);
+        }
+        assert_eq!(wheel_controls(), Some(WHEEL_NOTCH * 2.0));
+        next.execute("options.set", &json!({"wheel_controls": false})).unwrap();
+        assert_eq!(wheel_controls(), None);
         let out = next.execute("options.set", &json!({"buffer_size": 0, "sample_rate": 0, "output_device": "x".repeat(1000)})).unwrap();
         assert_eq!((&out["buffer_size"], &out["sample_rate"], out["output_device"].as_str().unwrap().len()), (&json!(0), &json!(0), MAX_NAME));
 

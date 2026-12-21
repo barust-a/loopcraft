@@ -836,7 +836,7 @@ pub(crate) fn wave_handles(app: &mut LoopcraftApp, ui: &Ui, id: &str, inner: Rec
         } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
             Some(if alt { at + resp.drag_delta().x / width * 0.1 } else { (pos.x - inner.left()) / width })
         } else {
-            app.focus.nudge(ui, &resp).map(|nudge| nudge.of(at, d.default))
+            widgets::nudge(app, ui, &resp).map(|nudge| nudge.of(at, d.default))
         };
         if let Some(to) = to.map(|to| to.clamp(0.0, 1.0)).filter(|to| (to - at).abs() > f32::EPSILON) {
             set_param(app, target, &control, d.id, to);

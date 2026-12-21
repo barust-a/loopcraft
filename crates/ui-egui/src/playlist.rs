@@ -654,21 +654,7 @@ fn group_row(
 /// The notches the wheel turned this frame with Alt held (a line of scrolling is one; up is more),
 /// and whether Shift was held too.
 fn alt_wheel(ui: &Ui) -> (f32, bool) {
-    let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
-    ui.input(|i| {
-        i.events.iter().fold((0.0, false), |(sum, every), event| match event {
-            egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.alt => {
-                let turned = delta.x + delta.y;
-                let notches = match unit {
-                    egui::MouseWheelUnit::Line => turned,
-                    egui::MouseWheelUnit::Point => turned / line,
-                    egui::MouseWheelUnit::Page => turned * 3.0,
-                };
-                (sum + notches, every || modifiers.shift)
-            }
-            _ => (sum, every),
-        })
-    })
+    widgets::wheel_notches(ui, |modifiers| modifiers.alt)
 }
 
 pub(crate) fn clip_name(project: &Project, source: &ClipSource) -> (String, [u8; 3]) {

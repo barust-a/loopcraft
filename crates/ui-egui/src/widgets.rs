@@ -483,6 +483,38 @@ pub fn drag_amount(ui: &Ui, resp: &Response, range_px: f32) -> Option<f32> {
     (resp.dragged() && dy != 0.0).then(|| -dy / range_px * if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 })
 }
 
+/// The notches the wheel turned this frame in the events whose modifiers `take` keeps (a line of
+/// scrolling is one; up is more), and whether Shift was held in any of them.
+pub fn wheel_notches(ui: &Ui, take: impl Fn(&egui::Modifiers) -> bool) -> (f32, bool) {
+    let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
+    ui.input(|i| {
+        i.events.iter().fold((0.0, false), |(sum, shift), event| match event {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if take(modifiers) => {
+                let turned = delta.x + delta.y;
+                let notches = match unit {
+                    egui::MouseWheelUnit::Line => turned,
+                    egui::MouseWheelUnit::Point => turned / line,
+                    egui::MouseWheelUnit::Page => turned * 3.0,
+                };
+                (sum + notches, shift || modifiers.shift)
+            }
+            _ => (sum, shift),
+        })
+    })
+}
+
+/// What the keyboard, assistive technology or the mouse wheel asks of the slider behind `resp`
+/// this frame. The wheel over it (unless Settings ▸ General says it only scrolls) moves it as a
+/// drag up would, and what it is on does not scroll; with Ctrl held it is left to zoom.
+pub fn nudge(app: &LoopcraftApp, ui: &Ui, resp: &Response) -> Option<focus::Nudge> {
+    app.focus.nudge(ui, resp).or_else(|| {
+        let notch = loopcraft_engine::prefs::wheel_controls().filter(|_| resp.hovered())?;
+        ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+        let (notches, _) = wheel_notches(ui, |modifiers| !modifiers.command);
+        (notches != 0.0).then_some(focus::Nudge::By(notches * notch))
+    })
+}
+
 /// `a` blended towards `b` by `amount` (0..1).
 pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     let ch = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount.clamp(0.0, 1.0)) as u8;
@@ -596,7 +628,7 @@ pub fn knob_with_direction<const CLOCKWISE_INCREASES: bool>(
     if resp.double_clicked() {
         return Some(default);
     }
-    if let Some(nudge) = app.focus.nudge(ui, &resp) {
+    if let Some(nudge) = nudge(app, ui, &resp) {
         return Some(nudge.of(value, default));
     }
     drag_amount(ui, &resp, 140.0).map(|d| (if CLOCKWISE_INCREASES { value + d } else { value - d }).clamp(0.0, 1.0))

@@ -2558,7 +2558,7 @@ impl LoopcraftApp {
             }
             widgets::access(self, ui, resp.id, |node| focus::slider(node, (project.tempo - 10.0) / 512.0, Some(format!("{:.3} BPM", project.tempo))));
             // An arrow key is a beat a minute.
-            let nudged = self.focus.nudge(ui, &resp).and_then(focus::Nudge::pixels);
+            let nudged = widgets::nudge(self, ui, &resp).and_then(focus::Nudge::pixels);
             if let Some(d) = widgets::drag_amount(ui, &resp, 1.0).or(nudged) {
                 let key = self.drag_key("tempo");
                 self.exec("transport.tempo", json!({"bpm": project.tempo + d * 0.5, "drag": key}));

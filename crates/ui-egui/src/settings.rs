@@ -789,7 +789,7 @@ fn dial(
     let value = app.settings.number_drag.filter(mine).map_or(stored, |(_, value)| value);
     widgets::lcd(ui.painter(), rect, &show(value), 13.0, t::TEXT(), Align2::CENTER_CENTER);
     widgets::access(app, ui, resp.id, |node| crate::focus::slider(node, ((value - min) / (max - min)) as f32, Some(show(value))));
-    let nudged = app.focus.nudge(ui, &resp).and_then(crate::focus::Nudge::pixels);
+    let nudged = widgets::nudge(app, ui, &resp).and_then(crate::focus::Nudge::pixels);
     if let Some(d) = widgets::drag_amount(ui, &resp, 1.0) {
         app.settings.number_drag = Some((resp.id, (value + f64::from(d) * unit * 0.5).clamp(min, max)));
     }
@@ -1405,6 +1405,15 @@ fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
     toggle(app, ui, "settings.general.welcome", rows.next(ui, "Welcome on start"), "show_welcome", current, hint);
     let hint = "A double-click on a pattern opens the piano roll, even when the pattern is only steps (off: those open in the channel rack)";
     toggle(app, ui, "settings.general.alwaysPianoRoll", rows.next(ui, "Always open piano roll"), "always_piano_roll", current, hint);
+    // The wheel over a knob or slider: whether it turns it, and beside that how far a notch does.
+    let row = rows.next(ui, "Wheel turns knobs");
+    let hint = "The mouse wheel over a knob or slider turns it (off: the wheel only scrolls)";
+    toggle(app, ui, "settings.general.wheel", row, "wheel_controls", current, hint);
+    let sensitivity: Vec<(String, Value)> = [0.25, 0.5, 1.0, 2.0, 4.0].iter().map(|s| (format!("Sensitivity: {:.0}%", s * 100.0), json!(s))).collect();
+    // In line with the second lights of the rows under it.
+    let picker = Rect::from_min_max(pos2(row.left() + 56.0, row.top()), row.max);
+    let hint = "How far a notch of the mouse wheel turns a knob or slider";
+    choice(app, ui, "settings.general.wheelSensitivity", picker, "wheel_sensitivity", current, &sensitivity, hint);
     let hint = "High contrast: stronger lettering and outlines around every control, in the theme you use";
     let (high_contrast, reduce_motion) = (t::high_contrast(), !t::eases());
     let setting = ("high_contrast", "High contrast");

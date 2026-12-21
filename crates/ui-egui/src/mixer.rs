@@ -204,11 +204,6 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let x = m.strip * (strip - 1) as f32;
         state.scroll = state.scroll.max(x + m.strip - page).min(x);
     }
-    if ui.rect_contains_pointer(lane) && !egui::Popup::is_any_open(ui.ctx()) {
-        // There is nothing to scroll up and down here: the wheel goes along the strips either way.
-        let delta = ui.input(|i| i.smooth_scroll_delta);
-        state.scroll -= delta.x + delta.y;
-    }
     state.scroll = state.scroll.clamp(0.0, (total - page).max(0.0));
     let scroll = state.scroll;
 
@@ -221,6 +216,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if lane_ui.is_rect_visible(strip_rect) {
             strip(app, &mut lane_ui, i, strip_rect, &m);
         }
+    }
+    // The wheel a knob or fader did not take goes along the strips, up and down alike.
+    if ui.rect_contains_pointer(lane) {
+        app.mixer.scroll -= unused_wheel(ui, |delta| delta.x + delta.y);
     }
     // Where a cable meets strip `i`, and whether that strip is in sight.
     let foot = |i: usize| {
@@ -427,7 +426,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
     });
     let new = if resp.double_clicked() {
         Some(0.8)
-    } else if let Some(nudge) = app.focus.nudge(ui, &resp) {
+    } else if let Some(nudge) = widgets::nudge(app, ui, &resp) {
         Some(nudge.of(pos, 0.8))
     } else if ui.input(|input| input.modifiers.alt) {
         // A tenth of the travel for the same way of the pointer, from where the cap is.
@@ -655,9 +654,6 @@ fn effects(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let body = Rect::from_min_max(rect.min + vec2(0.0, 24.0), rect.max);
     let visible = body.intersect(ui.clip_rect());
     let (page, total) = (visible.height().max(1.0), 4.0 + SLOT_H * rows as f32);
-    if ui.rect_contains_pointer(visible) && !egui::Popup::is_any_open(ui.ctx()) {
-        app.mixer.rack -= ui.input(|i| i.smooth_scroll_delta.y);
-    }
     app.mixer.rack = app.mixer.rack.clamp(0.0, (total - page).max(0.0));
     let (scroll, scrolls) = (app.mixer.rack, total > page);
     let rail = Rect::from_x_y_ranges(body.right() - 8.0..=body.right(), visible.y_range());
@@ -695,6 +691,20 @@ fn effects(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     if let Some(y) = drop_at {
         p.hline(rect.left() + 6.0..=right, y, Stroke::new(2.0, t::ACCENT()));
     }
+    // The wheel a mix knob did not take scrolls the rack.
+    if ui.rect_contains_pointer(visible) {
+        app.mixer.rack -= unused_wheel(ui, |delta| delta.y);
+    }
+}
+
+/// How far the wheel scrolls this frame, along `along`, when no control under the pointer took it
+/// ([`widgets::nudge`]) and no menu is open. Drawn already, what it scrolls moves in the next frame.
+fn unused_wheel(ui: &Ui, along: impl Fn(egui::Vec2) -> f32) -> f32 {
+    let by = if egui::Popup::is_any_open(ui.ctx()) { 0.0 } else { ui.input(|i| along(i.smooth_scroll_delta)) };
+    if by != 0.0 {
+        ui.ctx().request_repaint();
+    }
+    by
 }
 
 /// The effect in slot `s` of `count` on `insert`: its light, its name (a click opens it, a drag
@@ -1171,6 +1181,41 @@ mod tests {
         let (phase, source) = (egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
         h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -dy), phase, modifiers: Modifiers::NONE, source });
         h.run_steps(30);
+    }
+
+    #[test]
+    fn the_wheel_turns_the_knob_or_fader_under_it_unless_the_settings_leave_it_to_scroll() {
+        let mut h = harness();
+        // `lines` notches of the wheel over the control `id`, up being positive.
+        let notches = |h: &mut Harness, id: &str, lines: f32| {
+            let at = rect(h, id).center();
+            h.event(Event::PointerMoved(at));
+            let (phase, source) = (egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
+            h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, lines), phase, modifiers: Modifiers::NONE, source });
+            h.run_steps(30);
+        };
+        let (pan, volume) = (|h: &Harness| h.state().session.project.mixer[2].pan, |h: &Harness| h.state().session.project.mixer[2].volume);
+
+        // A notch is a fiftieth of the knob's turn: a pan of 0.04 either way. What the knob is on stays put.
+        notches(&mut h, "mixer.2.pan", 1.0);
+        assert!((pan(&h) - 0.04).abs() < 1e-4 && h.state().mixer.scroll == 0.0, "{}", pan(&h));
+        notches(&mut h, "mixer.2.pan", -3.0);
+        assert!((pan(&h) + 0.08).abs() < 1e-4, "{}", pan(&h));
+        // The fader goes up its travel; twice the sensitivity is twice as far.
+        let before = gain_to_fader(volume(&h));
+        notches(&mut h, "mixer.2.volume", 1.0);
+        let once = gain_to_fader(volume(&h)) - before;
+        assert!((once - 0.02).abs() < 1e-3, "{once}");
+        run(&mut h, "options.set", json!({"wheel_sensitivity": 2.0}));
+        notches(&mut h, "mixer.2.volume", 1.0);
+        assert!((gain_to_fader(volume(&h)) - before - 3.0 * once).abs() < 1e-3);
+
+        // Switched off, the wheel over the knob scrolls along the strips and turns nothing.
+        run(&mut h, "options.set", json!({"wheel_controls": false}));
+        let kept = h.state().session.project.mixer[2].clone();
+        notches(&mut h, "mixer.2.pan", -3.0);
+        assert_eq!(h.state().session.project.mixer[2], kept);
+        assert!(h.state().mixer.scroll > 0.0);
     }
 
     #[test]

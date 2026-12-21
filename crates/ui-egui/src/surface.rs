@@ -94,7 +94,7 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
             let moved = widgets::knob(app, ui, &id, rect, from, at, &hint);
             let resp = ui.ctx().read_response(widget);
             // A key goes a choice at a time on a parameter of choices.
-            let keyed = resp.as_ref().and_then(|resp| app.focus.nudge(ui, resp)).map(|nudge| nudged(nudge, at, steps(&app.session, control)));
+            let keyed = resp.as_ref().and_then(|resp| widgets::nudge(app, ui, resp)).map(|nudge| nudged(nudge, at, steps(&app.session, control)));
             if let Some(to) = keyed.or(moved).filter(|_| linked.is_some()) {
                 // A drag is one undo step; each key is a step of its own.
                 let mut params = json!({"control": n, "value": to});
@@ -155,7 +155,7 @@ fn slider(app: &mut LoopcraftApp, ui: &Ui, n: usize, rect: Rect, at: f32, linked
     let cap = Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 4.0, 10.0));
     widgets::raised(p, cap, 2.0, widgets::tint(t::FADER_CAP(), 0.3 * widgets::hover(p, &resp)), false);
     widgets::access(app, ui, resp.id, |node| focus::slider(node, at, None));
-    let new = if let Some(nudge) = app.focus.nudge(ui, &resp) {
+    let new = if let Some(nudge) = widgets::nudge(app, ui, &resp) {
         Some(nudged(nudge, at, app.session.project.surface.get(n).and_then(|control| steps(&app.session, control))))
     } else {
         resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()).map(|ptr| (travel.bottom() - ptr.y) / travel.height().max(1.0))
