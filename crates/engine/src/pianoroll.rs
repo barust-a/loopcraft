@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use loopcraft_audio::channel::{self, Event, Played, Tone};
-use loopcraft_project::{Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, MarkerKind, Note, PPQ, STEP, Target, Tick};
+use loopcraft_project::{Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, MarkerKind, Note, PPQ, PluginKind, Project, STEP, Target, Tick, sampler};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -663,6 +663,41 @@ fn alike(channels: &[Channel], a: &[(f64, Event)], b: &[(f64, Event)]) -> bool {
             let step = channels.get(x.channel).map_or(1.0, |c| f64::from(c.settings.gate()));
             at.round() == bt.round() && (x.len - y.len).abs() <= step / 2.0 + 1e-6 && bare(x) == bare(y)
         })
+        && held(channels, a).eq(held(channels, b))
+}
+
+/// For each of [`heard`]'s notes on a mono channel with portamento, whether it still sounds at the
+/// channel's next attack: the next note then glides from it instead of starting afresh.
+fn held<'a>(channels: &'a [Channel], notes: &'a [(f64, Event)]) -> impl Iterator<Item = bool> + 'a {
+    let gliding = |ch: usize| channels.get(ch).is_some_and(|c| c.settings.mono() && c.settings.porta() > 0.0);
+    notes.iter().enumerate().filter(move |(_, (_, e))| gliding(e.channel)).map(move |(i, (at, e))| {
+        let later = notes.get(i + 1..).unwrap_or_default().iter().take_while(|(_, n)| n.channel == e.channel);
+        later.map(|(t, _)| *t).find(|t| t.round() > at.round()).is_some_and(|next| at + e.len > next)
+    })
+}
+
+/// Whether a note of `c` sounds different from another seed, as it is set or as automation or a
+/// controller can set it: the Granular's grains, or a Sampler's random start, detune or note-own random LFO.
+fn draws_at_random(project: &Project, c: &Channel) -> bool {
+    let p = &c.plugin;
+    let links = project.mixer.iter().flat_map(|insert| &insert.effects).filter_map(|slot| slot.link.as_ref());
+    let moved: Vec<usize> = links
+        .chain(project.automation.iter().map(|curve| &curve.target))
+        .filter_map(|t| match *t {
+            Target::ChannelParam { channel, param } if channel == c.id => Some(param),
+            _ => None,
+        })
+        .collect();
+    let set = |i: usize, on: bool| on || moved.contains(&i);
+    match p.kind {
+        PluginKind::Granular => true,
+        PluginKind::Sampler => {
+            set(sampler::RANDOM_START, p.get(sampler::RANDOM_START) != 0.0)
+                || set(sampler::DETUNE, p.get(sampler::DETUNE) != 0.0)
+                || (set(sampler::LFO_SHAPE, p.get(sampler::LFO_SHAPE) >= 4.0) && set(sampler::LFO_RUN, p.get(sampler::LFO_RUN) < 0.5))
+        }
+        _ => false,
+    }
 }
 
 /// Compare each trigger independently: its chord emits at most MAX_EVENTS with the arp on.
@@ -768,6 +803,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     let before = heard(&project.channels, ch, live.id, score, swing, ms);
     if before.is_empty() {
         return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
+    }
+    // An arpeggio's steps draw their randomness from their chord's note, written notes from their own.
+    if before.iter().any(|(_, e)| project.channels.get(e.channel).is_some_and(|c| draws_at_random(project, c))) {
+        return Err(bad(format!("channel {ch}'s instrument draws each note's sound at random, which written notes would draw differently")));
     }
     let mut off = project.channels.clone();
     if let Some(c) = off.get_mut(ch) {
@@ -1722,6 +1761,31 @@ mod tests {
         run(&mut s, "channel.layer", json!({"channel": arp, "children": [0]}));
         refused(&mut s, "a layer is given the held chord, not each step");
         refused(&mut pitched(&[(0, 192, 60), (0, 192, 64), (0, 192, 67)], json!({"arp": "up", "echoes": 16})), "one note makes so many echoes at most");
+        // Each 23.76-tick step ends before the next; written as 10 ticks scaled by 2.5 it would still sound,
+        // and a mono channel with portamento would glide into the next step instead of striking it.
+        let held = |porta: f32| pitched(&triad, json!({"arp": "up", "arp_gate": 0.99, "gate": 2.5, "mono": 1, "porta": porta}));
+        refused(&mut held(50.0), "a rounded step would glide into the next");
+        run(&mut held(0.0), "pianoRoll.writeArpeggio", json!({}));
+        // A step draws its randomness from its chord's note, a written note from its own start.
+        let instrument = |kind, set: &[(usize, f32)]| {
+            let mut s = pitched(&triad, json!({"arp": "up"}));
+            let c = s.channel;
+            let mut plugin = loopcraft_project::Plugin::new(kind);
+            for &(i, v) in set {
+                plugin.set(i, v);
+            }
+            s.edit().channels[c].plugin = plugin;
+            s
+        };
+        use loopcraft_project::{PluginKind as K, sampler as sm};
+        refused(&mut instrument(K::Sampler, &[(sm::RANDOM_START, 0.5)]), "a sampler's random start");
+        refused(&mut instrument(K::Sampler, &[(sm::LFO_SHAPE, 4.0), (sm::LFO_PITCH, 1.0)]), "a sampler's random LFO");
+        refused(&mut instrument(K::Granular, &[]), "the Granular's grains");
+        let mut s = instrument(K::Sampler, &[]);
+        let id = s.project.channels[s.channel].id;
+        s.edit().automation.push(loopcraft_project::AutomationClip { target: Target::ChannelParam { channel: id, param: sm::DETUNE }, ..Default::default() });
+        refused(&mut s, "a sampler's automated detune");
+        run(&mut instrument(K::Sampler, &[(sm::LFO_SHAPE, 4.0), (sm::LFO_RUN, 1.0)]), "pianoRoll.writeArpeggio", json!({}));
         let mut s = pitched(&triad, json!({"arp": "up"}));
         s.edit().swing = 1.0;
         refused(&mut s, "a written step on an off-beat sixteenth would be swung");

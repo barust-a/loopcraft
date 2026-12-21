@@ -147,7 +147,9 @@ current pattern into its piano roll and switches **Arp** off so the notes play o
 settings (Length, Transpose, Echoes) still apply to the written notes, and a pattern that follows
 its notes keeps its length. When the written notes could not play as the arpeggio did, nothing
 changes and the message says why: a key range that leaves out part of the chord or all of it, a
-layer under or over the channel, more echoes than one note makes, swing that would move an off-beat step, an arpeggio
+layer under or over the channel, more echoes than one note makes, swing that would move an off-beat step,
+a Mono channel with Porta whose written step would glide into the next one instead of striking it, a
+Granular instrument or a Sampler whose random start, detune or random LFO draws each note's sound anew, an arpeggio
 that plays past the pattern's loop, across the edge of a playlist clip of it or across the song's
 loop or end, notes of the channel in other patterns that would play differently without the
 arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
