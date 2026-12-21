@@ -2235,12 +2235,27 @@ mod tests {
         for key in [60, 64, 67] {
             h.state_mut().exec("note.add", json!({"start": 0, "key": key, "len": 24}));
         }
+        // A named project with unsaved changes: its file, unsaved dot and title stay in view beside the chord.
+        h.state_mut().session.path = Some("song.lcp".into());
+        h.state_mut().exec("options.project", json!({"title": "Night Drive"}));
+        assert!(h.state().session.dirty);
         let check = |h: &Harness<'_, LoopcraftApp>| {
             h.get_by_role_and_label(egui::accesskit::Role::Status, "C major");
-            assert!(h.output().shapes.iter().any(|s| {
-                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("C major")
-                    && s.clip_rect.contains(t.pos) && s.clip_rect.contains(t.pos + vec2(t.galley.rows[0].glyphs[6].max_x(), 0.0)))
-            }));
+            // Where a text is drawn whole, if it is: the chord's up to the end of its name.
+            let seen = |wanted: &dyn Fn(&str) -> bool, len: usize| {
+                h.output().shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if wanted(t.galley.text()) => {
+                        let end = t.pos + vec2(t.galley.rows[0].glyphs[len - 1].max_x(), 0.0);
+                        (s.clip_rect.contains(t.pos) && s.clip_rect.contains(end)).then(|| Rect::from_two_pos(t.pos, end + vec2(0.0, t.galley.size().y)))
+                    }
+                    _ => None,
+                })
+            };
+            let chord = seen(&|s| s.starts_with("C major"), 7).expect("the chord is named in full");
+            for text in ["[song.lcp] •", "Night Drive"] {
+                let at = seen(&|s| s == text, text.chars().count()).unwrap_or_else(|| panic!("{text} is in view"));
+                assert!(!at.intersects(chord), "{text} is clear of the chord");
+            }
         };
         // Main Snap is set only on the toolbar: it stays there, chord or none, and still clicks on.
         let snap = |h: &mut Harness<'_, LoopcraftApp>| {

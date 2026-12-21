@@ -127,7 +127,7 @@ the size of the app window. Drag the divider between them to resize the column.
   song position; the bottom row the song position slider, typing keyboard and step edit, and the
   master volume. At larger interface scales, the window shortcuts and then the pattern selector
   also give way to keep the hint bar wide enough for the chord name; where even then it does not
-  fit, the chord name shows over the project panel. The piano roll's tools that do not fit its title bar
+  fit, the chord name shows in the project panel, beside the file name. The piano roll's tools that do not fit its title bar
   go on in a row under it.
 - **View ▸ Close all windows** is <kbd>F12</kbd>; plugin windows alone close with
   <kbd>Alt</kbd>+<kbd>F12</kbd>.

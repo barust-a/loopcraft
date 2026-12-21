@@ -2333,21 +2333,30 @@ impl LoopcraftApp {
         }
     }
 
-    /// The project panel at the start of the bar: the file over the project's title, and a key
-    /// that names the project.
+    /// The project panel at the start of the bar: its well, and a key that names the project. Its
+    /// text is [`Self::project_text`].
     fn project_panel(&mut self, ui: &egui::Ui, p: &egui::Painter, panel: Rect) {
         widgets::sunken(p, panel, 5.0, t::INSET());
-        let file = self.session.path.as_deref().and_then(|path| std::path::Path::new(path).file_name()).and_then(|f| f.to_str()).unwrap_or("untitled");
-        let title = &self.session.project.title;
-        let text = Rect::from_min_max(panel.min + vec2(8.0, 0.0), pos2(panel.right() - 30.0, panel.bottom()));
-        let clip = p.with_clip_rect(text);
-        let dirty = if self.session.dirty { " •" } else { "" };
-        clip.text(text.left_top() + vec2(0.0, 2.0), Align2::LEFT_TOP, format!("[{file}]{dirty}"), t::font(13.0), t::TEXT_DIM());
-        clip.text(text.left_bottom() - vec2(0.0, 2.0), Align2::LEFT_BOTTOM, if title.is_empty() { "New project" } else { title }, t::font(14.0), t::TEXT());
         let key = Rect::from_center_size(pos2(panel.right() - 15.0, panel.center().y), egui::Vec2::splat(widgets::MIN_HIT + 2.0));
         if widgets::bare_button(self, ui, "options.project", key, Icon::Settings, false, t::TEXT_DIM(), "Project settings: name the project").clicked() {
             self.invoke("options.project");
         }
+    }
+
+    /// The project panel's text: the file over the project's title, and at the right of the file's
+    /// line a `chord` the hint bar has no room for. Returns where the chord is, else the text.
+    fn project_text(&self, p: &egui::Painter, panel: Rect, chord: Option<&str>) -> Rect {
+        let file = self.session.path.as_deref().and_then(|path| std::path::Path::new(path).file_name()).and_then(|f| f.to_str()).unwrap_or("untitled");
+        let title = &self.session.project.title;
+        let text = Rect::from_min_max(panel.min + vec2(8.0, 0.0), pos2(panel.right() - 30.0, panel.bottom()));
+        let clip = p.with_clip_rect(text);
+        let line = pos2(text.left(), text.top() + 2.0);
+        let named = chord.map(|chord| clip.text(pos2(text.right(), line.y), Align2::RIGHT_TOP, chord, t::font(13.0), t::ACCENT()));
+        let dirty = if self.session.dirty { " •" } else { "" };
+        let file_room = named.map_or(text, |named| text.with_max_x(named.left() - 8.0));
+        p.with_clip_rect(file_room).text(line, Align2::LEFT_TOP, format!("[{file}]{dirty}"), t::font(13.0), t::TEXT_DIM());
+        clip.text(text.left_bottom() - vec2(0.0, 2.0), Align2::LEFT_BOTTOM, if title.is_empty() { "New project" } else { title }, t::font(14.0), t::TEXT());
+        named.unwrap_or(text)
     }
 
     /// The hint bar leads with the held or selected chord, alongside the active message. Drawn
@@ -2714,13 +2723,13 @@ impl LoopcraftApp {
         row.close(&p);
         let well = Rect::from_min_max(pos2(row.x + 7.0, y2 + 1.0), pos2(right, y2 + 33.0));
         let fits = well.width() >= named.max(61.0);
-        // Too narrow at a large interface scale: a chord is named over the project panel's text
-        // instead, its settings key left free. Without one the bar is left out.
-        let well = if fits { well } else { Rect::from_min_max(panel.min, pos2(panel.right() - 30.0, panel.bottom())).shrink(2.0) };
-        let shown = fits || hint.2.is_some();
+        // Too narrow at a large interface scale: the bar is left out, and a chord is named in the
+        // project panel instead, beside the file.
+        let spot = self.project_text(&p, panel, hint.2.as_deref().filter(|_| !fits));
+        let well = if fits { well } else { spot };
         // An error may run past the well: its tooltip reads in full what the bar says.
-        let error = (shown && (!self.status.is_empty() || self.settings.midi_error.is_some())).then(|| hint.0.clone());
-        self.hint_bar(&p, well, hint, shown);
+        let error = (fits && (!self.status.is_empty() || self.settings.midi_error.is_some())).then(|| hint.0.clone());
+        self.hint_bar(&p, well, hint, fits);
         if let Some(error) = error {
             ui.interact(well, egui::Id::unique("hint.status"), Sense::hover()).on_hover_text(error);
         }
