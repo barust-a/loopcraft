@@ -1748,7 +1748,8 @@ impl LoopcraftApp {
                 let from = if song { self.session.with_renderer(|r| r.recording_start.take()).unwrap_or(tick) } else { tick };
                 self.record(json!({"from": from, "song": song}));
             }
-            Some(false) if tick < last => {
+            // The renderer reports the wrap: a whole lap between two updates leaves the tick past the last one.
+            Some(false) if tick < last || movement.is_some_and(|m| m.wrapped) => {
                 self.record_landing(f64::from(self.session.project.pattern_len(self.session.pattern)), 0.0, true);
             }
             _ => {}
@@ -4275,7 +4276,8 @@ mod tests {
     fn a_note_snapped_to_the_pattern_end_stays_inside_the_pattern() {
         // Struck at tick 380 of 384: with Loop record it lands on the next lap's start, else (or
         // stopped before the wrap) on the last grid position. The pattern stays one bar.
-        for (loop_record, frames, at) in [(true, 3000, 0), (false, 3000, 360), (true, 250, 360)] {
+        // 96250 frames: past the wrap, one tick further than the release, in one update.
+        for (loop_record, frames, at) in [(true, 3000, 0), (true, 96250, 0), (false, 3000, 360), (true, 250, 360)] {
             let (mut app, _dir) = app("pattern-end");
             app.exec("options.loopRecord", json!({"on": loop_record}));
             app.exec("transport.record", json!({}));
