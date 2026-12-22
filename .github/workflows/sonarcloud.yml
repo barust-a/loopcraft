@@ -25,4 +25,7 @@ jobs:
     # render budget reads (crates/engine/tests/fuzz/main.rs).
     with:
       sampled-rust-tests: true
-    secrets: inherit
+    # Only what the shared workflow declares: the signing and dispatch secrets stay here.
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_CLOUD_PAT: ${{ secrets.SONAR_CLOUD_PAT }}
