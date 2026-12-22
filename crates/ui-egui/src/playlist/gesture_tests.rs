@@ -489,40 +489,36 @@ fn dragging_the_start_of_a_reversed_clip_into_its_sound_leaves_its_end() {
 }
 
 #[test]
-fn a_reversed_clip_that_was_trimmed_still_slips() {
+fn a_trimmed_reversed_clip_slips_over_what_was_cut_off() {
     let mut rig = reversed_rig(208);
     let looping = loopcraft_project::sampler::LOOP;
     rig.run("channel.param", json!({"channel": 4, "param": looping, "value": 1.0}));
     let edge = rig.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
     rig.drag(edge, edge + vec2(96.0 * rig.app().playlist.px_per_tick(), 0.0));
     assert!(rig.app().session.project.clips[0].audio.untrimmed.is_some());
-    let slip = |rig: &mut crate::rig::Rig, ticks: f32| {
-        let from = rig.rect("playlist.clip.0").center() + vec2(0.0, 8.0);
-        let to = from + vec2(ticks * rig.app().playlist.px_per_tick(), 0.0);
-        rig.request("ui.drag", json!({"from": [from.x, from.y], "to": [to.x, to.y], "ctrl": true, "alt": true}));
-        let clip = &rig.app().session.project.clips[0];
-        (clip.start, clip.len, clip.offset, clip.audio.untrimmed)
-    };
     let trimmed = rig.app().session.project.clips[0].clone();
     // Out and back in one drag leaves it as it was.
     let from = rig.rect("playlist.clip.0").center() + vec2(0.0, 8.0);
     let modifiers = Modifiers { ctrl: true, command: true, alt: true, ..Modifiers::NONE };
     let button = |pressed| egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed, modifiers };
-    let mut seen = Vec::new();
+    let away = from + vec2(60.0 * rig.app().playlist.px_per_tick(), 0.0);
     rig.h.event(egui::Event::ModifiersChanged(modifiers));
-    for ticks in [60.0, -60.0] {
-        let away = from + vec2(ticks * rig.app().playlist.px_per_tick(), 0.0);
-        for event in [egui::Event::PointerMoved(from), button(true), egui::Event::PointerMoved(away), egui::Event::PointerMoved(from), button(false)] {
-            rig.h.event(event);
-            rig.frames(2);
-            seen.push(rig.app().session.project.clips[0].offset);
-        }
-        assert_eq!(rig.app().session.project.clips[0], trimmed);
+    for event in [egui::Event::PointerMoved(from), button(true), egui::Event::PointerMoved(away)] {
+        rig.h.event(event);
+        rig.frames(2);
     }
-    rig.h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
-    assert!(seen.iter().any(|offset| *offset > 0), "one of the ways slides it: {seen:?}");
-    let ways = [slip(&mut rig, 30.0), slip(&mut rig, -30.0), slip(&mut rig, -30.0)];
-    assert!(ways.iter().any(|&(start, len, offset, whole)| (start, len, whole) == (96, 112, None) && offset.abs_diff(30) <= 1), "{ways:?}");
+    assert_ne!(rig.app().session.project.clips[0], trimmed, "the drag slides it");
+    for event in [egui::Event::PointerMoved(from), button(false), egui::Event::ModifiersChanged(Modifiers::NONE)] {
+        rig.h.event(event);
+        rig.frames(2);
+    }
+    assert_eq!(rig.app().session.project.clips[0], trimmed);
+    // To the right, more of what the trim cut off plays first.
+    rig.send("ui.drag", json!({"from": [from.x, from.y], "to": [away.x, away.y], "ctrl": true, "alt": true}));
+    let slid = &rig.app().session.project.clips[0];
+    let hidden = |clip: &loopcraft_project::Clip| clip.untrimmed().len - clip.untrimmed().lead + f64::from(clip.offset);
+    assert_eq!((slid.start, slid.len), (trimmed.start, trimmed.len));
+    assert!((hidden(slid) - hidden(&trimmed) - 60.0).abs() <= 1.0, "{slid:?}");
 }
 
 #[test]

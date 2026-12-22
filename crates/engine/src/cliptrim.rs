@@ -37,9 +37,22 @@ impl Session {
         self.simplest(&Clip { offset: offset as Tick, ..part(clip, clip.start, len, whole) })
     }
 
+    /// The reversed `clip` with its sound moved `by` ticks later under it, as far as its sample goes.
+    pub fn slide_reversed(&self, clip: &Clip, by: i64) -> Clip {
+        let (whole, by) = (clip.untrimmed(), by as f64);
+        let sample = self.clip_audio(clip).map_or(0.0, |audio| audio.ticks().round());
+        // First over what its trims hide of its whole play, then on over the rest of the sample.
+        let hidden = (whole.lead.max(0.0), (whole.len - whole.lead - f64::from(clip.len)).max(0.0));
+        let left_out = (sample - f64::from(clip.offset) - whole.len + whole.lead.min(0.0)).max(0.0);
+        let over = by.clamp(-hidden.1, hidden.0);
+        let offset = f64::from(clip.offset) + (by - over).min(left_out).round();
+        let untrimmed = Some(Untrimmed { lead: whole.lead - over, ..whole });
+        self.simplest(&Clip { offset: offset as Tick, audio: AudioProps { untrimmed, ..clip.audio }, ..clip.clone() })
+    }
+
     /// How far into its sample what `clip` plays of it starts: more than its offset where a reversed
     /// clip was trimmed at its end.
-    pub fn own_offset(&self, clip: &Clip) -> Tick {
+    pub(crate) fn own_offset(&self, clip: &Clip) -> Tick {
         let play = clip.audio.untrimmed.and_then(|_| self.backwards(clip));
         let end = play.map(|play| self.position(&play, clip.end()).min(play.sample) - play.shift);
         end.map_or(clip.offset, |end| (end.round() as Tick).max(clip.offset))
@@ -572,6 +585,57 @@ mod tests {
         s.edit().channels.last_mut().unwrap().pitch = 12.0;
         let cut = s.trim_start(&s.project.clips[0], 5 * BEAT / 2, 1);
         assert_keeps(&mut s, cut, 2.5..4.0, "two rounds in");
+    }
+
+    /// Checks that sliding the clip's sound `by` ticks moves all of it that stays under the clip that far.
+    fn assert_slides(s: &mut Session, by: i64, what: &str) {
+        let (whole, before) = (s.project.clips[0].clone(), played(s));
+        s.edit().clips[0] = s.slide_reversed(&whole, by);
+        let (from, to) = (whole.start as usize * TICK, whole.end() as usize * TICK);
+        let (slid, by) = (played(s), by as isize * TICK as isize);
+        let off = |at: usize| {
+            let was = at as isize - by;
+            // (Its edges fade.)
+            let kept = was > (from + TICK) as isize && was < (to - TICK) as isize;
+            if kept { (before.get(was as usize).unwrap_or(&0.0) - slid.get(at).unwrap_or(&0.0)).abs() } else { 0.0 }
+        };
+        let worst = (from + TICK..to - TICK).map(off).fold(0.0, f32::max);
+        assert!(worst < 0.01, "{what} by {by}: off by {worst}, {:?}", s.project.clips);
+        s.edit().clips[0] = whole;
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_slides_its_sound_as_far_as_asked() {
+        // The whole sample, one it outlasts, an octave up, and one that goes round.
+        let cases: [(&str, Tick, &[(usize, f32)]); 4] = [
+            ("whole", 3 * BEAT, &[]),
+            ("outlasting", 4 * BEAT, &[]),
+            ("higher", 3 * BEAT, &[(sampler::PITCH, 12.0)]),
+            ("looped", 4 * BEAT, &[(sampler::LOOP, 1.0)]),
+        ];
+        for (what, len, params) in cases {
+            let mut s = reversed_clip(len);
+            load(&mut s, 3 * RATE as usize);
+            for (param, value) in params {
+                s.edit().channels.last_mut().unwrap().plugin.set(*param, *value);
+            }
+            let trimmed = s.trim_start(&s.project.clips[0], BEAT, 1);
+            s.edit().clips[0] = trimmed;
+            for by in [1, 7, 48] {
+                assert_slides(&mut s, by, what);
+            }
+            let there = s.slide_reversed(&s.project.clips[0], 60);
+            let back = s.slide_reversed(&there, -60);
+            assert_eq!(back, s.project.clips[0], "{what}: there and back");
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_slides_no_further_than_its_sample() {
+        let mut s = reversed_clip(3 * BEAT);
+        s.edit().clips[0].len = BEAT;
+        let slid = |by: i64| s.slide_reversed(&s.project.clips[0], by).offset;
+        assert_eq!([-96, 0, 96, 900].map(slid), [0, 0, BEAT, 2 * BEAT]);
     }
 
     #[test]

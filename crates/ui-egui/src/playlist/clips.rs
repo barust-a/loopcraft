@@ -22,7 +22,7 @@ use craft::ui::style::DataColor;
 use egui::{Pos2, Rect, Ui, pos2, vec2};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_engine::views::Tool;
-use loopcraft_project::{AudioProps, CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project};
+use loopcraft_project::{CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project};
 use serde_json::{Value, json};
 
 use super::{ClipDrag, ClipMenuAt};
@@ -633,16 +633,10 @@ fn reversed_cut(session: &loopcraft_engine::Session, whole: &Clip, edit: &ClipEd
     let moved = |from: u32, by: i64| i64::from(from).saturating_add(by).clamp(0, i64::from(u32::MAX)) as u32;
     match edit {
         ClipEdit::Trim { kind: TrimKind::Stretch, .. } => None,
+        ClipEdit::Trim { delta, .. } | ClipEdit::Slip { delta, .. } if at(*delta) == 0 => Some(whole.clone()),
         ClipEdit::Trim { edge: ClipEdge::In, delta, .. } => Some(session.trim_start(whole, moved(whole.start, at(*delta)), 1)),
         ClipEdit::Trim { delta, .. } => Some(session.trim_end(whole, moved(whole.end(), at(*delta)), 1)),
-        ClipEdit::Slip { delta, .. } => {
-            // It slides from the part it plays, no further than the sample goes on either side.
-            let own = session.own_offset(whole);
-            let room = session.clip_audio(whole).map_or(0, |audio| moved(audio.ticks().round() as u32, -i64::from(whole.len)));
-            let offset = moved(own, at(-*delta)).min(room.max(own));
-            let slid = AudioProps { untrimmed: None, ..whole.audio };
-            Some(if offset == own { whole.clone() } else { Clip { offset, audio: slid, ..whole.clone() } })
-        }
+        ClipEdit::Slip { delta, .. } => Some(session.slide_reversed(whole, at(-*delta))),
         _ => None,
     }
 }
