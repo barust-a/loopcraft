@@ -764,6 +764,16 @@ mod tests {
     }
 
     #[test]
+    fn reversed_clips_shortened_by_their_length_play_the_rest_where_it_was() {
+        let mut s = reversed_clip(3 * BEAT);
+        let [third, second, first, _] = heard(&s);
+        run(&mut s, "playlist.setClip", json!({"clips": [0], "dlen": -i64::from(BEAT)}));
+        assert_heard(&s, [third, second, 0.0, 0.0]);
+        run(&mut s, "playlist.setClip", json!({"clips": [0], "dlen": BEAT}));
+        assert_heard(&s, [third, second, first, 0.0]);
+    }
+
+    #[test]
     fn a_reversed_clip_longer_than_its_sample_plays_the_rest_where_it_was() {
         let mut s = reversed_clip(4 * BEAT);
         let [third, second, first, silence] = heard(&s);
