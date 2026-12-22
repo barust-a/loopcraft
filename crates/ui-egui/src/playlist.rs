@@ -81,8 +81,8 @@ enum Drag {
     /// go (`to`: the start and track it would land on), as one step.
     Unique { clip: usize, grab: f32, to: Option<(u32, usize)> },
     /// Resizing from the start (`left`: what the clip plays stays where it is) or from the end.
-    /// `origin`: its start, length and offset when it was taken hold of.
-    Resize { clip: usize, left: bool, origin: (u32, u32, u32) },
+    /// `origin`: its start, length and offset when it was taken hold of, `grab` ticks after that edge.
+    Resize { clip: usize, left: bool, origin: (u32, u32, u32), grab: f32 },
     /// Stretching an audio clip by its start or end: what it plays stays, and takes longer or shorter.
     Stretch { clip: usize, left: bool, origin_len: u32 },
     /// Sliding what an audio or automation clip plays under it: the tick the pointer took hold at,
@@ -1763,7 +1763,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 Some(match edge_at(origin.x, cr) {
                     // Shift or Stretch mode on either edge of an audio clip stretches what it plays, where a plain drag trims or uncovers it.
                     Some(left) if (shift || app.session.view.arrange.stretch_mode) && audio => Drag::Stretch { clip: i, left, origin_len: c.len },
-                    Some(left) => Drag::Resize { clip: i, left, origin: (c.start, c.len, c.offset) },
+                    Some(left) => {
+                        let grab = tick_of(origin.x) - if left { c.start } else { c.end() } as f32;
+                        Drag::Resize { clip: i, left, origin: (c.start, c.len, c.offset), grab }
+                    }
                     // Ctrl+Alt slides what an audio or automation clip plays under it.
                     None if ctrl && alt && slips => Drag::Slip { clip: i, grab: tick_of(origin.x), offset: c.offset },
                     // Shift+V leaves the clip and its pattern alone: the copy is made where it is let go.
@@ -1786,7 +1789,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         };
     }
     // The final pointer move may arrive in the same frame as release.
-    let take_release = matches!(app.playlist.drag, Some(Drag::Step { .. } | Drag::Stretch { .. }));
+    let take_release = matches!(app.playlist.drag, Some(Drag::Step { .. } | Drag::Stretch { .. } | Drag::Resize { .. }));
     if let (Some(drag), Some(pos)) = (app.playlist.drag, resp.interact_pointer_pos().filter(|_| resp.dragged() || take_release && resp.drag_stopped())) {
         match drag {
             Drag::Curve { clip, automation, hit } => {
@@ -1849,13 +1852,19 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     app.playlist.drag = Some(Drag::Unique { clip, grab, to: Some(to) });
                 }
             }
-            Drag::Resize { clip, left, origin: (start, len, offset) } => {
+            Drag::Resize { clip, left, origin: (start, len, offset), grab } => {
                 if let Some(c) = project.clips.get(clip) {
                     // Trimmed from what it was, so dragging the edge back restores the clip.
                     let whole = loopcraft_project::Clip { start, len, offset, ..c.clone() };
-                    let (at, least) = (nearest(pos.x), snap_to.min(len));
+                    let (at, edge) = (nearest(pos.x), if left { start } else { whole.end() });
+                    // The edge goes back where it was as to a grid line: it may lie between two.
+                    let back = (tick_of(pos.x) - grab - edge as f32).abs() <= (tick_of(pos.x) - at as f32).abs();
                     // The clip gives up or takes back what it plays at that edge; the rest stays where it is.
-                    let cut = if left { app.session.trim_start(&whole, at, least) } else { app.session.trim_end(&whole, at, snap_to) };
+                    let cut = match left {
+                        _ if back => whole,
+                        true => app.session.trim_start(&whole, at, snap_to.min(len)),
+                        false => app.session.trim_end(&whole, at, snap_to),
+                    };
                     if (cut.start, cut.len, cut.offset) != (c.start, c.len, c.offset) {
                         let params = json!({"clip": clip, "start": cut.start, "len": cut.len, "offset": cut.offset, "drag": key});
                         app.clip_command("playlist.setClip", params);
@@ -3621,30 +3630,53 @@ mod tests {
         assert_eq!(shape(&rig), [(96, 192, 96)]);
     }
 
-    #[test]
-    fn dragging_an_edge_out_and_back_restores_a_reversed_clip_longer_than_its_sample() {
+    /// A rig with a clip `len` ticks long that plays a second of sound (208 ticks at 130 BPM) backwards.
+    fn reversed_rig(len: u32) -> crate::rig::Rig {
         let mut session = Session::default();
-        // A second of sound, 208 ticks at 130 BPM.
+        session.view.browser = false;
         session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 8000]] });
         let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": "take.wav"})).unwrap()["channel"].clone();
-        session.execute("playlist.addClip", &json!({"audio": channel, "start": 0, "len": 384})).unwrap();
+        session.execute("playlist.addClip", &json!({"audio": channel, "start": 0, "len": len})).unwrap();
         session.execute("playlist.clipProps", &json!({"clip": 0, "reversed": true})).unwrap();
-        let mut rig = crate::rig::Rig::with(session, 0.1);
+        crate::rig::Rig::with(session, 0.1)
+    }
+
+    /// Drags from `edge` a beat along and back, and lets go: in the frame the pointer returns in, or after it.
+    fn drag_a_beat_and_back(rig: &mut crate::rig::Rig, edge: Pos2, beats: f32, same_frame: bool) {
         let whole = rig.app().session.project.clips[0].clone();
-        let edge = rig.rect("playlist.clip0").left_bottom() + vec2(2.0, -8.0);
-        let inside = edge + vec2(96.0 * rig.app().playlist.px_per_tick, 0.0);
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        for event in [egui::Event::PointerMoved(edge), button(edge, true), egui::Event::PointerMoved(inside)] {
+        let inside = edge + vec2(beats * 96.0 * rig.app().playlist.px_per_tick, 0.0);
+        let button = |pressed| egui::Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for event in [egui::Event::PointerMoved(edge), button(true), egui::Event::PointerMoved(inside)] {
             rig.h.event(event);
             rig.frames(2);
         }
-        let trimmed = &rig.app().session.project.clips[0];
-        assert!(trimmed.start == 96 && trimmed.end() < whole.end(), "the silence at its end goes: {trimmed:?}");
-        rig.h.event(egui::Event::PointerMoved(edge));
+        assert_ne!(rig.app().session.project.clips[0], whole, "the drag trims it");
+        // (The harness would give each event it is handed a frame of its own.)
+        rig.h.input_mut().events.push(egui::Event::PointerMoved(edge));
+        if !same_frame {
+            rig.frames(2);
+        }
+        rig.h.input_mut().events.push(button(false));
         rig.frames(2);
-        rig.h.event(button(edge, false));
-        rig.frames(2);
-        assert_eq!(rig.app().session.project.clips[0], whole);
+        assert_eq!(rig.app().session.project.clips[0], whole, "let go in the same frame: {same_frame}");
+    }
+
+    #[test]
+    fn dragging_an_edge_out_and_back_restores_a_reversed_clip_longer_than_its_sample() {
+        for same_frame in [false, true] {
+            let mut rig = reversed_rig(384);
+            let edge = rig.rect("playlist.clip0").left_bottom() + vec2(2.0, -8.0);
+            drag_a_beat_and_back(&mut rig, edge, 1.0, same_frame);
+        }
+    }
+
+    #[test]
+    fn dragging_an_edge_between_two_grid_lines_out_and_back_restores_the_clip() {
+        for same_frame in [false, true] {
+            let mut rig = reversed_rig(208);
+            let edge = rig.rect("playlist.clip0").right_bottom() + vec2(-2.0, -8.0);
+            drag_a_beat_and_back(&mut rig, edge, -1.0, same_frame);
+        }
     }
 
     #[test]
