@@ -19,8 +19,8 @@ concurrency:
 
 jobs:
   sonarcloud:
-    # Tracked at @main so org-wide CI improvements propagate without PR churn.
-    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    # Pinned, as it receives the SonarCloud credentials: a change there reaches them only by a PR here.
+    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@5c6d94042c1d334c751ab24ed46e149043a02acd # main
     # Rust coverage runs its instrumented build with CRAFT_HOSTILE_DIVISOR=8, which the fuzz test's
     # render budget reads (crates/engine/tests/fuzz/main.rs).
     with:
