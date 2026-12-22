@@ -3402,6 +3402,14 @@ fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, 
     automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| Some((&auto.target, placed_after(clip, auto, pos, project.tempo)?)))
 }
 
+/// The channel `id` as automation sets it right after song position `pos`: what starts there plays it so.
+pub fn channel_after(project: &Project, id: u32, pos: f64) -> Option<Channel> {
+    let channel = project.channels.iter().find(|c| c.id == id)?.clone();
+    let mut alone = Project { channels: vec![channel], ..Project::default() };
+    automation_at(project, pos).for_each(|(target, value)| alone.apply_automation(target, value));
+    alone.channels.pop()
+}
+
 /// The value `auto`, placed as `clip`, gives the interval right after song tick `pos`. A stretch
 /// is measured from its first point in song ticks, as [`TempoRun::next_edge`] measures its
 /// steps, so a block scheduled at a step plays the level after it from that very tick.
