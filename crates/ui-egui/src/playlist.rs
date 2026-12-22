@@ -1851,13 +1851,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             Drag::Resize { clip, left } => {
                 if let Some(c) = project.clips.get(clip) {
                     let (at, least) = (nearest(pos.x), snap_to.min(c.len));
-                    // From the start, the clip gives up or takes back what it plays, which stays
-                    // where it is: no earlier than the start of its source.
-                    let start = if left { at.clamp(c.start.saturating_sub(c.offset), c.end().saturating_sub(least)) } else { c.start };
-                    let len = if left { c.end().saturating_sub(start) } else { at.saturating_sub(start).max(snap_to) };
-                    if (start, len) != (c.start, c.len) {
-                        let offset = c.offset.saturating_add(start).saturating_sub(c.start);
-                        app.clip_command("playlist.setClip", json!({"clip": clip, "start": start, "len": len, "offset": offset, "drag": key}));
+                    // The clip gives up or takes back what it plays at that edge; the rest stays where it is.
+                    let cut = if left { app.session.trim_start(c, at, least) } else { app.session.trim_end(c, at, snap_to) };
+                    if (cut.start, cut.len) != (c.start, c.len) {
+                        let params = json!({"clip": clip, "start": cut.start, "len": cut.len, "offset": cut.offset, "drag": key});
+                        app.clip_command("playlist.setClip", params);
                     }
                 }
             }
@@ -3597,6 +3595,27 @@ mod tests {
         rig.frames(3);
         assert_eq!(rig.app().session.project, original);
         assert_eq!(rig.app().session.history(), history);
+    }
+
+    #[test]
+    fn dragging_an_edge_of_a_reversed_clip_cuts_the_sound_at_that_edge() {
+        let mut rig = crate::rig::Rig::with(Session::default(), 0.1);
+        let channel = rig.run("channel.add", json!({"kind": "sampler"}))["channel"].clone();
+        rig.run("playlist.addClip", json!({"audio": channel, "start": 0, "len": 384}));
+        rig.run("playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        let shape = |rig: &crate::rig::Rig| rig.app().session.project.clips.iter().map(|c| (c.start, c.len, c.offset)).collect::<Vec<_>>();
+        let beat = vec2(96.0 * rig.app().playlist.px_per_tick, 0.0);
+        // It plays its sample from the far end back, so the start gives up the end of it.
+        let start = rig.rect("playlist.clip0").left_bottom() + vec2(2.0, -8.0);
+        rig.drag(start, start + beat);
+        assert_eq!(shape(&rig), [(96, 288, 0)]);
+        rig.drag(start + beat, start);
+        assert_eq!(shape(&rig), [(0, 384, 0)], "the start takes it back");
+        rig.drag(start, start + beat);
+        // The end gives up its first beat.
+        let end = rig.rect("playlist.clip0").right_bottom() + vec2(-2.0, -8.0);
+        rig.drag(end, end - beat);
+        assert_eq!(shape(&rig), [(96, 192, 96)]);
     }
 
     #[test]
