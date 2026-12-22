@@ -1,5 +1,5 @@
 use super::*;
-use loopcraft_project::{AudioProps, Channel, Clip, Plugin, PluginKind};
+use loopcraft_project::{AudioProps, Channel, Clip, Plugin, PluginKind, Untrimmed, sampler};
 
 const RATE: usize = 8000;
 
@@ -148,6 +148,38 @@ fn at_half_speed_a_reversed_clip_plays_the_part_of_its_sample_it_shows() {
                 r.render(&mut out);
                 let heard = out[out.len() - 2];
                 assert!((heard - level(at)).abs() < 2e-3, "half {half}, from beat {from}, at beat {at}: {heard}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_part_of_a_reversed_clip_plays_what_the_whole_does_there() {
+    // A second and a half of sound, which the clip outlasts.
+    let rising = || (0..RATE * 3 / 2).map(|i| 0.1 + 0.8 * i as f32 / RATE as f32 / 1.5).collect::<Vec<_>>();
+    let loops = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (1.0, 0.3, 0.0), (2.0, 0.3, 0.0), (1.0, 0.3, 120.0)];
+    for ((looped, from, cross), pitch) in loops.into_iter().flat_map(|l| [0.0, 7.0, -5.0].map(|pitch| (l, pitch))) {
+        let (mut project, bank) = song(rising(), AudioProps { reversed: true, ..AudioProps::default() });
+        let channel = Arc::make_mut(&mut project).channels.last_mut().unwrap();
+        channel.pitch = pitch;
+        for (param, value) in [(sampler::LOOP, looped), (sampler::LOOP_START, from), (sampler::CROSSFADE, cross)] {
+            channel.plugin.set(param, value);
+        }
+        let whole = render_offline(project.clone(), bank.clone(), RATE as u32, PlayMode::Song, 0.0).channels.swap_remove(0);
+        for start in [PPQ / 2, 2 * PPQ, 3 * PPQ + 1] {
+            let mut part = (*project).clone();
+            (part.clips[0].start, part.clips[0].len) = (start, 4 * PPQ - start);
+            part.clips[0].audio.untrimmed = Some(Untrimmed { lead: f64::from(start), len: f64::from(4 * PPQ) });
+            let from_part = render_offline(Arc::new(part), bank.clone(), RATE as u32, PlayMode::Song, 0.0).channels.swap_remove(0);
+            // And so does playback that starts there.
+            let mut seeked = render_span(project.clone(), bank.clone(), RATE as u32, PlayMode::Song, Some((start, 4 * PPQ)), 0.0).0.channels.swap_remove(0);
+            seeked.splice(0..0, vec![0.0; (start as usize * RATE).div_ceil(PPQ as usize)]);
+            let kept = (start as usize * RATE).div_ceil(PPQ as usize) + 100..4 * RATE - 100;
+            for (what, part) in [("the part", from_part), ("a seek", seeked)] {
+                // (It starts on a whole frame, so it may be one off.)
+                let shifted = |by: usize| kept.clone().map(|i| (whole[i] - part[i + by - 1]).abs()).fold(0.0, f32::max);
+                let off = shifted(0).min(shifted(1)).min(shifted(2));
+                assert!(off < 2e-3, "{what} from {start}, loop {looped} from {from} crossing {cross}, at {pitch}: {off}");
             }
         }
     }

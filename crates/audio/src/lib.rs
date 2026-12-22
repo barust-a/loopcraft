@@ -54,6 +54,7 @@ pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
 pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::Stretched;
+pub use voice::clip_drift;
 use voice::{Spare, Voice};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
@@ -543,6 +544,19 @@ pub struct RecordingMove {
     pub wrapped: bool,
 }
 
+/// The whole play a reversed clip plays on with: the song tick it starts at and the ticks per
+/// frame there, and in output frames how far it has got and how long it is, both from the clip's
+/// start where that comes first.
+struct WholePlay {
+    start: f64,
+    tps: f64,
+    played: f64,
+    len: f64,
+}
+
+/// How little before a frame a tick still counts as on it: rounding noise.
+const FRAME_ROUNDING: f64 = 1e-6;
+
 pub struct Renderer {
     project: Arc<Project>,
     /// The bar map of `project`, made when it is staged: what the metronome and the effects that
@@ -614,6 +628,8 @@ pub struct Renderer {
     live: Option<Live>,
     /// What automation sends installed plugins in the block being rendered ([`Live::sent`]).
     sent: hosted::Sent,
+    /// Scratch for the channels of a reversed clip's voice in that block ([`Live::then`]).
+    then: Option<Project>,
     /// The scratch of a block: a buffer and a sidechain bus per insert, the routing order (in
     /// `waiting`, [`ROUTED`] marks an insert that is in the order) and what the playhead passes.
     mix: Scratch,
@@ -872,6 +888,7 @@ impl Renderer {
             pdc: Pdc::default(),
             output_insert: None,
             live: None,
+            then: None,
             sent: hosted::Sent::default(),
             mix: Scratch::default(),
             peaks: Vec::new(),
@@ -1884,6 +1901,24 @@ impl Renderer {
         true
     }
 
+    /// The whole play that `clip`, a reversed one lying from song tick `start`, plays on with from
+    /// tick `from`. `tps` is the tempo there.
+    fn whole_play(&self, project: &Project, clip: &Clip, (start, from): (f64, f64), tps: f64) -> WholePlay {
+        let whole = clip.untrimmed();
+        let (clip_start, start) = (start, start - whole.lead);
+        // (A performance, past the song's end, has the one tempo.)
+        if self.performing() {
+            let early = (-whole.lead).max(0.0);
+            return WholePlay { start, tps, played: (from - start + early) / tps, len: (whole.len + early) / tps };
+        }
+        let tps = self.ticks_per_sample(tempo_after(project, start.max(0.0)) * self.speed());
+        // The frame a tick is played at. What lies before the song is timed as its start is.
+        let rate = f64::from(self.sample_rate) / f64::from(self.speed());
+        let frame = |tick: f64| (self.tempos.secs(project, tick) * rate + tick.min(0.0) / tps + FRAME_ROUNDING).floor();
+        let first = frame(clip_start.min(start));
+        WholePlay { start, tps, played: frame(from) - first, len: whole.len / tps + frame(start) - first }
+    }
+
     /// Plays what `clip` holds in `[t0, t1)`, the clip lying from song tick `start` to `end`: the
     /// stretch of its pattern there goes into `spans`, its audio starts a voice. `delay` gives the
     /// block frame of a song tick.
@@ -1916,7 +1951,6 @@ impl Renderer {
                     && project.channel_audible(ch)
                 {
                     let from = if starts_now { start } else { t0 };
-                    let root = channels.get(ch).map_or(60.0, |c| c.plugin.get(loopcraft_project::sampler::ROOT)) as u8;
                     let (left, props) = ((end - from) / tps, clip.audio);
                     // Under a tempo curve the clip has a copy of its own, made along the curve (which
                     // a performance, past the song's end, does not play).
@@ -1939,12 +1973,24 @@ impl Renderer {
                     } else {
                         0.0
                     };
-                    let mut into = (from - start + offset) / tps / f64::from(self.sample_rate);
+                    let whole = props.reversed.then(|| self.whole_play(project, clip, (start, from), tps));
+                    let mut into = whole.as_ref().map_or((from - start + offset) / tps, |whole| offset / whole.tps) / f64::from(self.sample_rate);
                     if resampled || repitched || slowed {
                         into *= f64::from(key_ratio(tune));
                     }
+                    // A reversed clip keeps the settings its whole play starts with.
+                    let mut then = self.then.take();
+                    let set = match (&mut then, &whole) {
+                        (Some(then), Some(whole)) if !self.performing() => {
+                            realtime::channel_then(then, project, channels, ch, whole.start);
+                            &then.channels
+                        }
+                        _ => channels,
+                    };
+                    let root = set.get(ch).map_or(60.0, |c| c.plugin.get(loopcraft_project::sampler::ROOT)) as u8;
                     self.spare.clip = true;
-                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, delay(from), left, into, copy.as_ref());
+                    let at = delay(from);
+                    let mut voice = self.spawn(set, ch, root, 1.0, 0.0, at, left, into, copy.as_ref());
                     if let (Some(v), Some((copy, secs))) = (voice.as_deref_mut(), own) {
                         v.play_copy(copy, secs);
                     }
@@ -1958,8 +2004,12 @@ impl Renderer {
                     if let Some(v) = voice.filter(|_| props != Default::default()) {
                         let fades = (f64::from(props.fade_in) / tps, f64::from(props.fade_out) / tps);
                         let gain = db_to_gain(props.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1));
-                        v.shape(gain, fades, (props.curve_in, props.curve_out), (from - start) / tps, left, props.reversed);
+                        v.shape(gain, fades, (props.curve_in, props.curve_out), (from - start) / tps, left);
+                        if let Some(whole) = whole {
+                            v.reverse(at, whole.played, whole.len);
+                        }
                     }
+                    self.then = then;
                 }
             }
         }
@@ -2496,10 +2546,12 @@ impl Renderer {
         // processes it ([`hosted::Sent`]).
         if let Some(live) = live.as_mut() {
             std::mem::swap(&mut self.sent, &mut live.sent);
+            self.then = live.then.take();
         }
         let unstaged = self.block(out, &project, live.as_ref().filter(|_| automated).map_or(&project, |live| &live.project));
         if let Some(live) = live.as_mut() {
             std::mem::swap(&mut self.sent, &mut live.sent);
+            live.then = self.then.take();
         }
         self.live = live;
         let allocations = unstaged + std::mem::take(&mut self.spare.made) + u32::from(self.held() != held);
@@ -3402,11 +3454,17 @@ fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, 
     automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| Some((&auto.target, placed_after(clip, auto, pos, project.tempo)?)))
 }
 
-/// The channel `id` as automation sets it right after song position `pos`: what starts there plays it so.
-pub fn channel_after(project: &Project, id: u32, pos: f64) -> Option<Channel> {
+/// The automation up to song position `pos`, or at the song's start.
+fn automation_before(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, f32)> {
+    automation_at(project, pos.next_down().max(0.0))
+}
+
+/// The channel `id` as a clip that starts at song position `pos` plays it: the block it starts in
+/// begins before it, so a step right there comes too late for it.
+pub fn channel_at(project: &Project, id: u32, pos: f64) -> Option<Channel> {
     let channel = project.channels.iter().find(|c| c.id == id)?.clone();
     let mut alone = Project { channels: vec![channel], ..Project::default() };
-    automation_at(project, pos).for_each(|(target, value)| alone.apply_automation(target, value));
+    automation_before(project, pos).for_each(|(target, value)| alone.apply_automation(target, value));
     alone.channels.pop()
 }
 

@@ -386,13 +386,15 @@ pub(crate) fn cut(project: &mut Project, list: &[usize], cuts: &[Tick]) -> Vec<u
 pub(crate) fn piece(clip: &Clip, from: Tick, to: Tick) -> Option<Clip> {
     let (start, end) = (clip.start.max(from), clip.end().min(to));
     let sliced = matches!(clip.source, ClipSource::Automation { .. }) && (start != clip.start || end != clip.end());
+    let (offset, untrimmed) = clip.source_after(start - clip.start);
     let audio = AudioProps {
+        untrimmed,
         automation_trimmed: if sliced { Some(true) } else { clip.audio.automation_trimmed },
         fade_in: clip.audio.fade_in.saturating_sub(start - clip.start),
         fade_out: clip.audio.fade_out.saturating_sub(clip.end().saturating_sub(end)),
         ..clip.audio
     };
-    (end > start).then(|| Clip { start, len: end - start, offset: clip.offset.saturating_add(start - clip.start).min(MAX_TICK), audio, ..clip.clone() })
+    (end > start).then(|| Clip { start, len: end - start, offset, audio, ..clip.clone() })
 }
 
 /// Replaces the song from `from` to `to` with `gap` ticks of silence: what lies in the range goes,

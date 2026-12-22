@@ -162,7 +162,7 @@ fn trim(s: &mut Session, p: &Value, edge: Edge, way: i64) -> Result<Value> {
                 to
             };
         }
-        sub(s, "playlist.setClip", &json!({"clip": i, "start": cut.start, "len": cut.len, "offset": cut.offset}))?;
+        sub(s, "playlist.setClip", &json!({"clip": i, "start": cut.start, "len": cut.len, "offset": cut.offset, "untrimmed": cut.audio.untrimmed}))?;
         trimmed.push(i);
     }
     Ok(json!({"trimmed": trimmed, "cursor": [to, track]}))

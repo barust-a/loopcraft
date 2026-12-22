@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use loopcraft_engine::views::Snap;
 use loopcraft_engine::{Held, PLAYLIST_GRID, prefs};
-use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track, TrackGroup};
+use loopcraft_project::{AudioProps, CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track, TrackGroup, Untrimmed};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -81,13 +81,13 @@ enum Drag {
     /// go (`to`: the start and track it would land on), as one step.
     Unique { clip: usize, grab: f32, to: Option<(u32, usize)> },
     /// Resizing from the start (`left`: what the clip plays stays where it is) or from the end.
-    /// `origin`: its start, length and offset when it was taken hold of, `grab` ticks after that edge.
-    Resize { clip: usize, left: bool, origin: (u32, u32, u32), grab: f32 },
+    /// `origin`: its start, length, offset and untrimmed play when it was taken hold of, `grab` ticks after that edge.
+    Resize { clip: usize, left: bool, origin: (u32, u32, u32, Option<Untrimmed>), grab: f32 },
     /// Stretching an audio clip by its start or end: what it plays stays, and takes longer or shorter.
     Stretch { clip: usize, left: bool, origin_len: u32 },
     /// Sliding what an audio or automation clip plays under it: the tick the pointer took hold at,
     /// and where the clip started in its sample or curve then.
-    Slip { clip: usize, grab: f32, offset: u32 },
+    Slip { clip: usize, grab: f32, offset: u32, origin: (u32, Option<Untrimmed>) },
     /// Dragging a point of an automation clip, or the handle that bends the stretch after one.
     Curve { clip: usize, automation: usize, hit: autocurve::Hit },
     /// Step drawing through an automation clip's curve: where the pointer was last (a song tick
@@ -1384,7 +1384,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let ticks = buf.frames() as f32 / buf.sample_rate.max(1) as f32 * project.tempo * loopcraft_project::PPQ as f32 / 60.0 / clip.audio.speed() as f32;
             // Reversed, it plays what it shows forwards from the far end back: the mirrored sample
             // lies so that the end of that part is at the clip's start.
-            let lead = if clip.audio.reversed { ticks - ((clip.offset + clip.len) as f32).min(ticks) } else { clip.offset as f32 };
+            let whole = clip.untrimmed();
+            let lead = if clip.audio.reversed { ticks - (clip.offset as f32 + whole.len as f32).min(ticks) + whole.lead as f32 } else { clip.offset as f32 };
             let inner =
                 Rect::from_min_size(pos2(cr.left() - lead * ppt, cr.top() + CLIP_TITLE + 1.0), vec2((ticks * ppt).max(1.0), cr.height() - CLIP_TITLE - 3.0));
             let c = g.with_clip_rect(cr.intersect(grid));
@@ -1765,10 +1766,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     Some(left) if (shift || app.session.view.arrange.stretch_mode) && audio => Drag::Stretch { clip: i, left, origin_len: c.len },
                     Some(left) => {
                         let grab = tick_of(origin.x) - if left { c.start } else { c.end() } as f32;
-                        Drag::Resize { clip: i, left, origin: (c.start, c.len, c.offset), grab }
+                        Drag::Resize { clip: i, left, origin: (c.start, c.len, c.offset, c.audio.untrimmed), grab }
                     }
                     // Ctrl+Alt slides what an audio or automation clip plays under it.
-                    None if ctrl && alt && slips => Drag::Slip { clip: i, grab: tick_of(origin.x), offset: c.offset },
+                    None if ctrl && alt && slips => {
+                        Drag::Slip { clip: i, grab: tick_of(origin.x), offset: app.session.own_offset(c), origin: (c.offset, c.audio.untrimmed) }
+                    }
                     // Shift+V leaves the clip and its pattern alone: the copy is made where it is let go.
                     None if shift && ui.input(|i| i.key_down(Key::V)) && matches!(c.source, ClipSource::Pattern { .. }) => {
                         Drag::Unique { clip: i, grab, to: None }
@@ -1852,10 +1855,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     app.playlist.drag = Some(Drag::Unique { clip, grab, to: Some(to) });
                 }
             }
-            Drag::Resize { clip, left, origin: (start, len, offset), grab } => {
+            Drag::Resize { clip, left, origin: (start, len, offset, untrimmed), grab } => {
                 if let Some(c) = project.clips.get(clip) {
                     // Trimmed from what it was, so dragging the edge back restores the clip.
-                    let whole = loopcraft_project::Clip { start, len, offset, ..c.clone() };
+                    let whole = loopcraft_project::Clip { start, len, offset, audio: AudioProps { untrimmed, ..c.audio }, ..c.clone() };
                     let (at, edge) = (nearest(pos.x), if left { start } else { whole.end() });
                     // The edge goes back where it was as to a grid line: it may lie between two.
                     let back = (tick_of(pos.x) - grab - edge as f32).abs() <= (tick_of(pos.x) - at as f32).abs();
@@ -1865,8 +1868,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         true => app.session.trim_start(&whole, at, snap_to.min(len)),
                         false => app.session.trim_end(&whole, at, snap_to),
                     };
-                    if (cut.start, cut.len, cut.offset) != (c.start, c.len, c.offset) {
-                        let params = json!({"clip": clip, "start": cut.start, "len": cut.len, "offset": cut.offset, "drag": key});
+                    if cut != *c {
+                        let untrimmed = cut.audio.untrimmed;
+                        let params = json!({"clip": clip, "start": cut.start, "len": cut.len, "offset": cut.offset, "untrimmed": untrimmed, "drag": key});
                         app.clip_command("playlist.setClip", params);
                     }
                 }
@@ -1880,8 +1884,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     app.clip_command("playlist.clipProps", json!({"clip": clip, "len": len, "anchor_end": left, "drag": key}));
                 }
             }
-            Drag::Slip { clip, grab, offset } => {
-                if let Some(c) = project.clips.get(clip) {
+            Drag::Slip { clip, grab, offset, origin } => {
+                // (A trimmed reversed clip slides from the part it plays, not from its offset.)
+                let own = |c: &loopcraft_project::Clip| loopcraft_project::Clip { offset: app.session.own_offset(c), ..c.clone() };
+                if let Some(c) = &project.clips.get(clip).map(own) {
                     // No further than the sample or curve goes: it starts no later than the clip and ends no earlier.
                     let whole = match c.source {
                         ClipSource::Automation { index } => project.automation.get(index).map(|auto| auto.end() as f32),
@@ -1890,7 +1896,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     let room = whole.map_or(0.0, |whole| whole - c.len as f32).max(0.0);
                     let to = (offset as f32 - (tick_of(pos.x) - grab)).clamp(0.0, room).round() as u32;
                     if to != c.offset {
-                        app.clip_command("playlist.setClip", json!({"clip": clip, "offset": to, "drag": key}));
+                        let (offset, untrimmed) = if to == offset { origin } else { (to, None) };
+                        app.clip_command("playlist.setClip", json!({"clip": clip, "offset": offset, "untrimmed": untrimmed, "drag": key}));
                     }
                 }
             }
@@ -3659,6 +3666,58 @@ mod tests {
         rig.h.input_mut().events.push(button(false));
         rig.frames(2);
         assert_eq!(rig.app().session.project.clips[0], whole, "let go in the same frame: {same_frame}");
+    }
+
+    #[test]
+    fn dragging_the_start_of_a_reversed_clip_into_its_sound_leaves_its_end() {
+        for looped in [0.0, 1.0] {
+            let mut rig = reversed_rig(384);
+            let looping = loopcraft_project::sampler::LOOP;
+            rig.run("channel.param", json!({"channel": 4, "param": looping, "value": looped}));
+            let edge = rig.rect("playlist.clip0").left_bottom() + vec2(2.0, -8.0);
+            rig.drag(edge, edge + vec2(96.0 * rig.app().playlist.px_per_tick, 0.0));
+            let clip = rig.app().session.project.clips[0].clone();
+            // The rest is still the part that begins a beat into its play.
+            assert_eq!((clip.start, clip.end(), clip.offset), (96, 384, 0));
+            assert_eq!(clip.audio.untrimmed, Some(Untrimmed { lead: 96.0, len: 384.0 }));
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_that_was_trimmed_still_slips() {
+        let mut rig = reversed_rig(208);
+        let looping = loopcraft_project::sampler::LOOP;
+        rig.run("channel.param", json!({"channel": 4, "param": looping, "value": 1.0}));
+        let edge = rig.rect("playlist.clip0").left_bottom() + vec2(2.0, -8.0);
+        rig.drag(edge, edge + vec2(96.0 * rig.app().playlist.px_per_tick, 0.0));
+        assert!(rig.app().session.project.clips[0].audio.untrimmed.is_some());
+        let slip = |rig: &mut crate::rig::Rig, ticks: f32| {
+            let from = rig.rect("playlist.clip0").center() + vec2(0.0, 8.0);
+            let to = from + vec2(ticks * rig.app().playlist.px_per_tick, 0.0);
+            rig.request("ui.drag", json!({"from": [from.x, from.y], "to": [to.x, to.y], "ctrl": true, "alt": true}));
+            let clip = &rig.app().session.project.clips[0];
+            (clip.start, clip.len, clip.offset, clip.audio.untrimmed)
+        };
+        let trimmed = rig.app().session.project.clips[0].clone();
+        // Out and back in one drag leaves it as it was.
+        let from = rig.rect("playlist.clip0").center() + vec2(0.0, 8.0);
+        let modifiers = Modifiers { ctrl: true, command: true, alt: true, ..Modifiers::NONE };
+        let button = |pressed| egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed, modifiers };
+        let mut seen = Vec::new();
+        rig.h.event(egui::Event::ModifiersChanged(modifiers));
+        for ticks in [60.0, -60.0] {
+            let away = from + vec2(ticks * rig.app().playlist.px_per_tick, 0.0);
+            for event in [egui::Event::PointerMoved(from), button(true), egui::Event::PointerMoved(away), egui::Event::PointerMoved(from), button(false)] {
+                rig.h.event(event);
+                rig.frames(2);
+                seen.push(rig.app().session.project.clips[0].offset);
+            }
+            assert_eq!(rig.app().session.project.clips[0], trimmed);
+        }
+        rig.h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        assert!(seen.iter().any(|offset| *offset > 0), "one of the ways slides it: {seen:?}");
+        let ways = [slip(&mut rig, 30.0), slip(&mut rig, -30.0), slip(&mut rig, -30.0)];
+        assert!(ways.iter().any(|&(start, len, offset, whole)| (start, len, whole) == (96, 112, None) && offset.abs_diff(30) <= 1), "{ways:?}");
     }
 
     #[test]

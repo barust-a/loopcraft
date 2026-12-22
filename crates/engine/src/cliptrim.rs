@@ -1,118 +1,177 @@
 //! Moving one edge of a playlist clip: the part that stays plays what it played there.
+//!
+//! A reversed clip starts as far into its sample as it is long, so one that lost an edge remembers
+//! the whole play it is a part of ([`Untrimmed`]), and the trims only move its edges over that.
 
-use loopcraft_audio::{channel_after, song_secs, tempo_after};
-use loopcraft_project::{Channel, Clip, ClipSource, MAX_TICK, PPQ, Tick, sampler};
+use loopcraft_audio::{channel_at, clip_drift, song_secs, tempo_after};
+use loopcraft_project::{AudioProps, Channel, Clip, ClipSource, MAX_TICK, PPQ, TEMPO_RANGE, Tick, Untrimmed, sampler};
 
 use crate::Session;
 
 impl Session {
     /// `clip` with its start moved to `to`, as near as its source and the `least` ticks it keeps allow.
     pub fn trim_start(&self, clip: &Clip, to: Tick, least: Tick) -> Clip {
-        if let Some(sound) = self.backwards(clip, clip.start) {
-            return self.trim_backwards_start(clip, &sound, to, least);
+        let latest = clip.end().saturating_sub(least);
+        if let Some(play) = self.backwards(clip) {
+            let start = to.min(latest).max(self.earliest_start(clip, &play));
+            return self.simplest(&part(clip, start, clip.end() - start, clip.untrimmed()));
         }
-        let start = to.max(clip.start.saturating_sub(clip.offset)).min(clip.end().saturating_sub(least));
+        let start = to.max(clip.start.saturating_sub(clip.offset)).min(latest);
         let offset = clip.offset.saturating_add(start).saturating_sub(clip.start);
         Clip { start, len: clip.end() - start, offset, ..clip.clone() }
     }
 
     /// `clip` with its end moved to `to`, as near as its source and the `least` ticks it keeps allow.
     pub fn trim_end(&self, clip: &Clip, to: Tick, least: Tick) -> Clip {
-        if let Some(sound) = self.backwards(clip, clip.start) {
-            return sound.trim_end(clip, to, least);
+        let len = to.saturating_sub(clip.start).max(least);
+        let Some(play) = self.backwards(clip) else { return Clip { len, ..clip.clone() } };
+        let end = clip.start.saturating_add(len).min(self.latest_end(clip, &play));
+        let len = end - clip.start;
+        let uncovered = self.position(&play, end) + HAIR;
+        if end <= clip.end() || play.goes_round() || play.is_silent() || uncovered >= play.lowest {
+            return self.simplest(&part(clip, clip.start, len, clip.untrimmed()));
         }
-        Clip { len: to.saturating_sub(clip.start).max(least), ..clip.clone() }
+        // It uncovers what its offset left out, and still starts where it did.
+        let offset = (uncovered - play.shift).max(0.0).floor();
+        let whole = Untrimmed { len: (play.from - play.shift - offset) / play.rate, ..clip.untrimmed() };
+        self.simplest(&Clip { offset: offset as Tick, ..part(clip, clip.start, len, whole) })
     }
 
-    /// What `clip` plays when it is reversed and starts at `tick`; `None` for one that plays forwards.
-    fn backwards(&self, clip: &Clip, tick: Tick) -> Option<Backwards> {
-        let ClipSource::Audio { channel } = clip.source else { return None };
+    /// How far into its sample what `clip` plays of it starts: more than its offset where a reversed
+    /// clip was trimmed at its end.
+    pub fn own_offset(&self, clip: &Clip) -> Tick {
+        let play = clip.audio.untrimmed.and_then(|_| self.backwards(clip));
+        let end = play.map(|play| self.position(&play, clip.end()).min(play.sample) - play.shift);
+        end.map_or(clip.offset, |end| (end.round() as Tick).max(clip.offset))
+    }
+
+    /// The whole play of `clip` when it is reversed; `None` for one that plays forwards.
+    fn backwards(&self, clip: &Clip) -> Option<Backwards> {
+        let ClipSource::Audio { channel: id } = clip.source else { return None };
         if !clip.audio.reversed {
             return None;
         }
-        // A clip keeps the tempo and the pitch that automation gives where it starts.
-        let channel = channel_after(&self.project, channel, f64::from(tick))?;
-        let tempo = f64::from(tempo_after(&self.project, f64::from(tick)));
-        // (How long a missing sample is, nobody knows.)
-        let sample = self.clip_audio(clip).map_or(f64::from(MAX_TICK), |audio| audio.ticks() * tempo_stretch(&channel, self.project.tempo));
-        Some(Backwards {
-            sample: sample * tempo / f64::from(self.project.tempo.max(1.0)),
-            rate: sampler_rate(&channel),
+        let whole = clip.untrimmed();
+        let start = f64::from(clip.start) - whole.lead;
+        // It keeps the tempo and the sampler settings that automation gives where it starts.
+        let channel = channel_at(&self.project, id, start)?;
+        let stored = self.project.channels.iter().find(|c| c.id == id)?;
+        let tempo = f64::from(tempo_after(&self.project, start.max(0.0)));
+        let scale = tempo_stretch(stored, self.project.tempo) * tempo / f64::from(self.project.tempo.max(1.0));
+        let (sample, looped) = self.region(clip, &channel, scale);
+        let (drawn, detune) = clip_drift(&channel.plugin);
+        let (rate, shift) = (sampler_rate(&channel) * detune, drawn * sample);
+        let lowest = f64::from(clip.offset) + shift;
+        let from = (lowest + whole.len * rate).min(sample);
+        let mut play = Backwards {
+            start,
+            from,
+            top: from,
+            lowest,
+            shift,
+            sample,
+            looped,
+            rate,
             ticks_per_sec: tempo * f64::from(PPQ) / 60.0,
-            rounds: rounds(&channel),
-        })
+            delay: f64::from(channel.plugin.get(sampler::ENV_DELAY)),
+            channel,
+        };
+        play.top = self.position(&play, clip.start).clamp(from, sample.max(from));
+        Some(play)
     }
 
-    fn trim_backwards_start(&self, clip: &Clip, sound: &Backwards, to: Tick, least: Tick) -> Clip {
-        let to = to.min(clip.end().saturating_sub(least)).min(self.latest_start(clip, sound)).max(self.earliest_start(clip, sound));
-        if to == clip.start {
-            return clip.clone();
-        }
-        let cut = self.started_at(clip, sound, to);
-        if cut.len >= least || to < clip.start {
-            return cut;
-        }
-        // Where less than `least` is left of the sound, the start stops that much before its end.
-        let earlier = to.saturating_sub(least - cut.len);
-        Some(earlier).filter(|to| *to > clip.start).map(|to| self.started_at(clip, sound, to)).filter(|cut| cut.len >= least).unwrap_or_else(|| clip.clone())
+    /// How long the part of the sample is that `channel` plays for `clip`, and its loop in it, in
+    /// ticks that `scale` makes those of another tempo.
+    fn region(&self, clip: &Clip, channel: &Channel, scale: f64) -> (f64, Option<Loop>) {
+        // (How long a missing sample is, nobody knows.)
+        let Some(audio) = self.clip_audio(clip) else { return (f64::from(MAX_TICK), None) };
+        let plugin = &channel.plugin;
+        let ((lo, hi), (a, b)) = sampler::regions(plugin);
+        let frames = audio.buf.frames() as f64;
+        let ticks = |from: f32, to: f32| f64::from(to - from) * frames / audio.per_tick * scale;
+        let (start, end) = if plugin.get(sampler::REVERSE) >= 0.5 { (ticks(b, hi), ticks(a, hi)) } else { (ticks(lo, a), ticks(lo, b)) };
+        let mode = plugin.get(sampler::LOOP) as usize;
+        let looped = (mode > 0 && f64::from(b - a) * frames >= 2.0).then_some(Loop { start, end, bounces: mode == 2 });
+        (ticks(lo, hi), looped)
     }
 
-    /// `clip` from `to` on, as far as a reversed clip can play that.
-    fn started_at(&self, clip: &Clip, sound: &Backwards, to: Tick) -> Clip {
-        let Some(next) = self.backwards(clip, to) else { return clip.clone() };
-        let sound_end = self.sound_end(clip, sound);
-        // Offsets are ticks of the tempo at the clip's start: a new start may change that.
-        let scale = next.ticks_per_sec / sound.ticks_per_sec;
-        let gone = self.secs(clip.start, to) * sound.ticks_per_sec * sound.rate;
-        let whole = clip.end() - to;
-        if sound_end.is_some() && to > clip.start && sound.goes_round(clip) {
-            return next.start_in_loop(clip, to, sound.in_round(gone) * scale);
-        }
-        let lowest = f64::from(clip.offset) * scale;
-        // Past its sound, the silence is what stays: a clip that starts beyond its sample.
-        if sound.is_silent(clip) || sound_end.is_some_and(|end| to >= end) {
-            return Clip { start: to, len: whole, offset: lowest.max(next.sample - NOISE).ceil() as Tick, ..clip.clone() };
-        }
-        let from = ((sound.from(clip) - gone) * scale).min(next.sample);
-        // Sound that lasts to the clip's end may go on into what its offset leaves out.
-        let lowest = if sound_end.is_some() { lowest } else { 0.0 };
-        let left = ((from - lowest) / next.rate - NOISE).ceil() as Tick;
-        if left >= whole {
-            return Clip { start: to, len: whole, offset: next.offset(from, whole), ..clip.clone() };
-        }
-        // What follows the sample goes, unless the clip starts from the sample's end: one that kept it would.
-        let len = if from < next.sample { left.max(1) } else { whole };
-        Clip { start: to, len, offset: lowest.round() as Tick, ..clip.clone() }
+    /// Where in the sample `play` is at song tick `tick`, as if it had no end and did not loop.
+    fn position(&self, play: &Backwards, tick: Tick) -> f64 {
+        let before = (-play.start).max(0.0) / play.ticks_per_sec;
+        let gone = song_secs(&self.project, f64::from(tick)) - song_secs(&self.project, play.start.max(0.0)) + before;
+        let gone = if gone > 0.0 { (gone - play.delay).max(0.0) } else { gone };
+        play.from - gone * play.ticks_per_sec * play.rate
     }
 
-    /// The seconds from `start` to `end` in the song; negative where `end` comes first.
-    fn secs(&self, start: Tick, end: Tick) -> f64 {
-        song_secs(&self.project, f64::from(end)) - song_secs(&self.project, f64::from(start))
-    }
-
-    /// The song tick at which the clip has played all its sample, if it lasts longer than that.
-    fn sound_end(&self, clip: &Clip, sound: &Backwards) -> Option<Tick> {
-        let played = (sound.reach(clip).min(sound.sample) - f64::from(clip.offset)).max(0.0) / sound.rate;
-        let over = |tick: Tick| self.secs(clip.start, tick) * sound.ticks_per_sec >= played - NOISE;
-        let end = first_tick(clip.start, clip.end(), over);
-        (end < clip.end()).then_some(end)
-    }
-
-    /// How late the clip can start: in its first round, where the next ones play something else.
-    fn latest_start(&self, clip: &Clip, sound: &Backwards) -> Tick {
-        let only_first = sound.goes_round(clip) && sound.rounds == Rounds::Unlike;
-        self.sound_end(clip, sound).filter(|_| only_first).map_or(MAX_TICK, |end| end.saturating_sub(1).max(clip.start))
-    }
-
-    /// How early the clip can start: a silent one anywhere, any other with the end of its sample.
-    fn earliest_start(&self, clip: &Clip, sound: &Backwards) -> Tick {
-        if sound.is_silent(clip) {
+    /// How early the clip can start: with the end of its sample, or anywhere when it is silent. Not
+    /// before its whole play did where that would change what follows.
+    fn earliest_start(&self, clip: &Clip, play: &Backwards) -> Tick {
+        if play.is_silent() {
             return 0;
         }
-        // (An offset is up to half a tick off.)
-        let unheard = (sound.sample - sound.from(clip) + sound.rate.min(1.0) / 2.0) / sound.rate;
-        first_tick(0, clip.start, |tick| self.secs(tick, clip.start) * sound.ticks_per_sec <= unheard)
+        let plugin = &play.channel.plugin;
+        let highest = match play.looped.filter(|_| !play.starts_past_loop()) {
+            // Its delay goes by where it starts.
+            _ if play.delay > 0.0 => play.top,
+            // It goes back up as far as it came from.
+            Some(looped) if looped.bounces || plugin.get(sampler::CROSSFADE) > 0.0 => play.top,
+            // From its loop's end on it would go round.
+            Some(looped) => play.top.max(looped.end - 1.0),
+            None => play.sample,
+        };
+        first_tick(0, clip.start, |tick| self.position(play, tick) <= highest + HAIR)
     }
+
+    /// How late the clip can end: with the start of its sample, unless it goes round there or is silent.
+    fn latest_end(&self, clip: &Clip, play: &Backwards) -> Tick {
+        let (at_end, lowest) = (self.position(play, clip.end()), play.looped.map_or(play.shift, |looped| looped.start.max(play.shift)));
+        let ended = at_end < play.lowest.max(lowest) - HAIR;
+        if play.is_silent() || play.goes_round() || play.can_go_round() && !ended {
+            return MAX_TICK.max(clip.end());
+        }
+        if ended {
+            return clip.end();
+        }
+        let most = (at_end - lowest).max(0.0) / play.rate * f64::from(TEMPO_RANGE.1) * f64::from(PPQ) / 60.0 / play.ticks_per_sec;
+        first_tick(clip.end(), clip.end().saturating_add(most.ceil() as Tick), |tick| self.position(play, tick) <= lowest + HAIR)
+    }
+
+    /// `clip` without its untrimmed play where it plays the same without.
+    fn simplest(&self, clip: &Clip) -> Clip {
+        let Some(play) = self.backwards(clip) else { return clip.clone() };
+        let ends = self.position(&play, clip.end());
+        let offsets = [Some(clip.offset), whole_tick(ends - play.shift).filter(|end| *end > clip.offset)];
+        let plain = offsets.into_iter().flatten().map(|offset| Clip { offset, audio: AudioProps { untrimmed: None, ..clip.audio }, ..clip.clone() });
+        let alike = |plain: &Clip| self.backwards(plain).is_some_and(|own| self.plays_alike(clip, &play, &own));
+        plain.into_iter().find(alike).unwrap_or_else(|| clip.clone())
+    }
+
+    /// Whether `own`, a play that starts with `clip`, sounds as `play` does from there to the clip's end.
+    fn plays_alike(&self, clip: &Clip, play: &Backwards, own: &Backwards) -> bool {
+        let (now, ends) = (self.position(play, clip.start), self.position(play, clip.end()));
+        // (A delay or a loop goes by where it starts, and so does how far that can grow back.)
+        let starts_alike = play.start == own.start || play.delay == 0.0 && own.delay == 0.0 && play.looped.is_none();
+        let set_alike = own.channel == play.channel && (own.sample, own.ticks_per_sec) == (play.sample, play.ticks_per_sec);
+        if !set_alike || !starts_alike {
+            return false;
+        }
+        if play.is_silent() || own.is_silent() {
+            return play.is_silent() && own.is_silent();
+        }
+        // Past its loop's start it plays the whole loop, or as far up as it began.
+        let rounds_alike = play.looped.is_none_or(|looped| ends >= looped.start || (now - play.top).abs() < NOISE || play.loops_whole() && own.loops_whole());
+        (own.top - now).abs() < NOISE && rounds_alike
+    }
+}
+
+/// `clip` from `start` on, `len` ticks long, as a part of `whole`.
+fn part(clip: &Clip, start: Tick, len: Tick, whole: Untrimmed) -> Clip {
+    let lead = whole.lead + f64::from(start) - f64::from(clip.start);
+    Clip { start, len, audio: AudioProps { untrimmed: Some(Untrimmed { lead, ..whole }), ..clip.audio }, ..clip.clone() }
+}
+
+fn whole_tick(ticks: f64) -> Option<Tick> {
+    (ticks > -NOISE && (ticks - ticks.round()).abs() < NOISE).then(|| ticks.round() as Tick)
 }
 
 /// The first tick from `low` on, but no later than `high`, from which on `holds` does.
@@ -143,105 +202,64 @@ fn stretches(channel: &Channel) -> bool {
     channel.plugin.get(sampler::STRETCH) >= 0.5
 }
 
-/// What a sampler plays after the start of a sample played backwards.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Rounds {
-    /// Nothing.
-    None,
-    /// The whole sample again, each time.
-    Alike,
-    /// A part of it, or there and back, or crossfaded: not what the first round played.
-    Unlike,
+/// Rounding noise of a place in a sample, in ticks.
+const NOISE: f64 = 1e-6;
+/// What is too little of a tick to make a clip a tick longer for.
+const HAIR: f64 = 0.01;
+
+/// A sampler's loop, in ticks of its sample.
+#[derive(Clone, Copy, PartialEq)]
+struct Loop {
+    start: f64,
+    end: f64,
+    bounces: bool,
 }
 
-fn rounds(channel: &Channel) -> Rounds {
-    let plugin = &channel.plugin;
-    let (played, looped) = sampler::regions(plugin);
-    match plugin.get(sampler::LOOP) as usize {
-        0 => Rounds::None,
-        1 if plugin.get(sampler::CROSSFADE) <= 0.0 && looped == played => Rounds::Alike,
-        _ => Rounds::Unlike,
-    }
-}
-
-/// Rounding noise, which is not another tick.
-const NOISE: f64 = 0.001;
-
-/// The sample of a reversed clip, which plays from the end of the clip's length in it back to its offset.
+/// The whole play of a reversed clip: from `from` in the sample back to `lowest`; and the clip's own
+/// from `top`, which is higher where it starts first.
 struct Backwards {
-    /// The length of the whole sample, in ticks of the tempo it plays at.
+    /// The song tick it starts at.
+    start: f64,
+    /// Places in the sample, in ticks of the tempo it plays at.
+    from: f64,
+    top: f64,
+    lowest: f64,
+    /// How far above the clip's offset that is: where the sampler starts at random.
+    shift: f64,
+    /// The length of the whole sample.
     sample: f64,
+    looped: Option<Loop>,
     /// The ticks of sample that a tick of that tempo plays.
     rate: f64,
     ticks_per_sec: f64,
-    rounds: Rounds,
+    /// The seconds before the sampler starts to play.
+    delay: f64,
+    /// The channel with the settings it keeps.
+    channel: Channel,
 }
 
 impl Backwards {
-    /// Where in the sample the clip's length reaches.
-    fn reach(&self, clip: &Clip) -> f64 {
-        f64::from(clip.offset) + f64::from(clip.len) * self.rate
-    }
-
-    /// Where in the sample the clip starts. Offsets are whole ticks and halves round up: rounding
-    /// them down here finds the same place after each of many small trims.
-    fn from(&self, clip: &Clip) -> f64 {
-        let lowest = self.reach(clip) - 0.5 - NOISE;
-        if lowest + 1.0 > self.sample { self.sample } else { lowest.ceil() }
-    }
-
-    /// The offset of a clip that starts at `from` in the sample and is `len` long.
-    fn offset(&self, from: f64, len: Tick) -> Tick {
-        (from - f64::from(len) * self.rate + 0.5 + NOISE) as Tick
-    }
-
-    /// Where in the sample a loop is once `gone` of it has played.
-    fn in_round(&self, gone: f64) -> f64 {
-        let gone = gone.rem_euclid(self.sample);
-        // Less than a tick from where a round starts is there.
-        if gone < self.rate || self.sample - gone < self.rate { self.sample } else { self.sample - gone }
-    }
-
-    /// The clip from `to` on, where its loop is at `from`. A reversed clip goes round only from the
-    /// end of its sample: one that starts inside a round plays the rest of that round.
-    fn start_in_loop(&self, clip: &Clip, to: Tick, from: f64) -> Clip {
-        let whole = clip.end() - to;
-        let len = if from + NOISE < self.sample { whole.min((from / self.rate + NOISE) as Tick) } else { whole };
-        Clip { start: to, len, offset: self.offset(from, len), ..clip.clone() }
-    }
-
-    fn trim_end(&self, clip: &Clip, to: Tick, least: Tick) -> Clip {
-        let end = to.max(clip.start.saturating_add(least)).min(self.latest_end(clip));
-        let len = end - clip.start;
-        // Where only what follows the sample goes, the clip stops in the sample where it did.
-        let same = self.sound_len(clip) < clip.len && self.sound_len(clip) <= len;
-        let offset = if same { clip.offset } else { self.offset(self.from(clip), len) };
-        Clip { len, offset, ..clip.clone() }
-    }
-
-    /// How late the clip can end: with the start of its sample, unless it goes round there or is silent.
-    fn latest_end(&self, clip: &Clip) -> Tick {
-        let from_the_end = self.reach(clip) + self.rate > self.sample;
-        if self.rounds != Rounds::None && from_the_end || self.is_silent(clip) {
-            return MAX_TICK.max(clip.end());
-        }
-        let uncovered = if self.sound_len(clip) < clip.len { 0.0 } else { f64::from(clip.offset) / self.rate };
-        clip.end().saturating_add((uncovered + NOISE) as Tick)
-    }
-
-    /// The ticks a clip with this one's offset takes to play from the end of its sample.
-    fn sound_len(&self, clip: &Clip) -> Tick {
-        ((self.sample - f64::from(clip.offset)).max(0.0) / self.rate - NOISE).ceil() as Tick
-    }
-
     /// Whether the clip starts beyond its sample.
-    fn is_silent(&self, clip: &Clip) -> bool {
-        f64::from(clip.offset) >= self.sample
+    fn is_silent(&self) -> bool {
+        self.lowest >= self.sample
     }
 
-    /// Whether the clip plays its loop again where its sample ends: one that plays the whole sample does.
-    fn goes_round(&self, clip: &Clip) -> bool {
-        self.rounds != Rounds::None && clip.offset == 0 && self.from(clip) >= self.sample
+    /// Whether it plays on when it gets to its loop's start: from the loop's end, or back up.
+    fn goes_round(&self) -> bool {
+        self.can_go_round() && self.looped.is_some_and(|looped| self.lowest <= looped.start)
+    }
+
+    /// Whether it would with no offset.
+    fn can_go_round(&self) -> bool {
+        self.starts_past_loop() || self.looped.is_some_and(|looped| looped.bounces)
+    }
+
+    fn loops_whole(&self) -> bool {
+        self.starts_past_loop() && self.goes_round()
+    }
+
+    fn starts_past_loop(&self) -> bool {
+        self.looped.is_some_and(|looped| self.top >= looped.end - NOISE)
     }
 }
 
@@ -258,6 +276,8 @@ mod tests {
     /// A beat, which lasts a second at the 60 BPM of these songs.
     const BEAT: Tick = 96;
     const BEATS: usize = 4;
+    /// The frames of a tick at that tempo.
+    const TICK: usize = 100;
 
     fn run(s: &mut Session, id: &str, p: Value) {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
@@ -274,6 +294,13 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"audio": channel, "track": 0, "start": 0, "len": len}));
         run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
         s
+    }
+
+    /// Has the sampler play `frames` of a sound that is nowhere the same twice.
+    fn load(s: &mut Session, frames: usize) {
+        let sound = |i: usize| (i as f32 * 0.02).sin() * 0.1 + 0.5 * i as f32 / frames as f32;
+        s.add_sample("rising.wav", AudioBuffer { sample_rate: RATE, channels: vec![(0..frames).map(sound).collect()] });
+        s.edit().channels.last_mut().unwrap().plugin.sample = "rising.wav".into();
     }
 
     fn played(s: &Session) -> Vec<f32> {
@@ -396,18 +423,20 @@ mod tests {
         assert!(whole[..kept].iter().any(|x| x.abs() > 0.1) && off < 0.01, "it plays something else: {off}");
     }
 
-    /// The most that the song differs from `before` in the given beats, but for the fades at their edges.
+    /// The most that the song differs from `before` in the given beats, but for the fades at their
+    /// edges. (A clip starts on a whole frame: its sound may be one off.)
     fn difference(s: &Session, before: &[f32], beats: std::ops::Range<f64>) -> f32 {
         let frame = |beat: f64| (beat * f64::from(RATE)) as usize;
         let kept = frame(beats.start + 0.02)..frame(beats.end - 0.02);
         let after = played(s);
         assert!(before[kept.clone()].iter().any(|x| x.abs() > 0.05), "it was silent there");
-        before[kept.clone()].iter().zip(&after[kept]).map(|(was, is)| (was - is).abs()).fold(0.0, f32::max)
+        let off = |by: usize| kept.clone().map(|i| (before[i] - after[i + by - 1]).abs()).fold(0.0, f32::max);
+        off(0).min(off(1)).min(off(2))
     }
 
     #[test]
     fn a_start_trimmed_past_a_tempo_change_leaves_the_rest_where_it_was() {
-        for (bpm, seconds) in [(120, 2.0), (40, 3.0)] {
+        for (bpm, seconds) in [(120, 2.0), (40, 4.0)] {
             let mut s = reversed_clip(3 * BEAT);
             run(&mut s, "playlist.tempoChange", json!({"tick": 0, "bpm": 60}));
             run(&mut s, "playlist.tempoChange", json!({"tick": BEAT, "bpm": bpm}));
@@ -416,50 +445,221 @@ mod tests {
             let (whole, before) = (s.project.clips.iter().find(|clip| clip.audio.reversed).unwrap().clone(), played(&s));
             let at = s.project.clips.iter().position(|clip| *clip == whole).unwrap();
             let cut = s.trim_start(&whole, BEAT, BEAT);
-            assert_eq!(cut.start, BEAT);
+            assert_eq!((cut.start, cut.end()), (BEAT, whole.end()));
             s.edit().clips[at] = cut.clone();
             let off = difference(&s, &before, 1.0..seconds);
             assert!(off < 0.02, "at {bpm} BPM it plays something else: {off}, {cut:?}");
-            // The start takes back what it gave up. (The silence that a slower tempo leaves is gone.)
-            let back = s.trim_start(&cut, 0, BEAT);
-            assert_eq!((back.start, back.end()), (0, cut.end()));
-            assert!(bpm < 60 || back == whole, "{back:?}");
+            assert_eq!(s.trim_start(&cut, 0, BEAT), whole, "it takes back what it gave up");
         }
+    }
+
+    /// Has a curve hold what `target` is at each of the `points` (song tick, its own units) until the next.
+    fn automate(s: &mut Session, target: Target, points: &[(Tick, f32)]) {
+        let scale = s.project.automation_scale(&target).unwrap();
+        let point = |&(tick, units): &(Tick, f32)| AutoPoint { tick, value: scale.level(units), mode: CurveMode::Hold, ..AutoPoint::default() };
+        let (index, points) = (s.project.automation.len(), points.iter().map(point).collect());
+        s.edit().automation.push(AutomationClip { target, points, ..AutomationClip::default() });
+        run(s, "playlist.addClip", json!({"automation": index, "track": 1, "start": 0, "len": 4 * BEAT}));
     }
 
     #[test]
     fn a_reversed_clip_plays_the_rest_where_it_was_at_the_pitch_a_curve_gives_it() {
         let mut s = reversed_clip(4 * BEAT);
         let channel = s.project.channels.last().unwrap().id;
-        let target = Target::ChannelPitch { channel };
-        let octave = s.project.automation_scale(&target).unwrap().level(12.0);
-        let points = vec![AutoPoint { tick: 0, value: octave, ..AutoPoint::default() }];
-        let index = s.project.automation.len();
-        s.edit().automation.push(AutomationClip { target, points, ..AutomationClip::default() });
-        run(&mut s, "playlist.addClip", json!({"automation": index, "track": 1, "start": 0, "len": 4 * BEAT}));
+        automate(&mut s, Target::ChannelPitch { channel }, &[(0, 12.0)]);
         // An octave up, the sample is over after a beat and a half: only silence goes.
         let before = played(&s);
         let cut = s.trim_end(&s.project.clips[0], 2 * BEAT, BEAT);
-        assert_eq!((cut.len, cut.offset), (2 * BEAT, 0));
+        assert_eq!(cut.len, 2 * BEAT);
         s.edit().clips[0] = cut;
         assert!(difference(&s, &before, 0.0..1.5) < 0.001);
     }
 
     #[test]
-    fn a_start_trimmed_near_the_end_of_the_sound_keeps_the_last_of_it() {
-        let mut s = reversed_clip(4 * BEAT);
+    fn a_start_trimmed_past_a_pitch_change_keeps_the_pitch_it_had() {
+        let mut s = reversed_clip(3 * BEAT);
+        let channel = s.project.channels.last().unwrap().id;
+        automate(&mut s, Target::ChannelPitch { channel }, &[(0, 0.0), (BEAT / 2, 12.0)]);
+        let before = played(&s);
+        trim(&mut s, "playlist.cursorStartLater", 0);
+        assert_eq!((s.project.clips[0].start, s.project.clips[0].end()), (BEAT, 3 * BEAT));
+        assert!(difference(&s, &before, 1.0..3.0) < 0.001);
+    }
+
+    /// A reversed clip of a rising sound from beat 1 on, with `params` set in its sampler.
+    fn later_clip(len: Tick, params: &[(usize, f32)]) -> Session {
+        let mut s = reversed_clip(len);
+        load(&mut s, 3 * RATE as usize);
+        let sampler = &mut s.edit().channels.last_mut().unwrap().plugin;
+        assert!(params.iter().all(|&(param, value)| sampler.set(param, value)));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "start": BEAT}));
+        s
+    }
+
+    /// Checks that `cut` plays what the clip did in the given beats.
+    fn assert_keeps(s: &mut Session, cut: Clip, beats: std::ops::Range<f64>, what: &str) {
+        let before = played(s);
+        s.edit().clips[0] = cut;
+        let off = difference(s, &before, beats);
+        assert!(off < 0.01, "{what}: {off}, {:?}", s.project.clips[0]);
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_keeps_every_sampler_setting_it_started_with() {
+        let steps = [
+            (sampler::ROOT, 60.0, 67.0),
+            (sampler::GAIN, -12.0, 0.0),
+            (sampler::REVERSE, 0.0, 1.0),
+            (sampler::CROSSFADE, 0.0, 300.0),
+            // (Only the tempo and the stretch that the project stores count.)
+            (sampler::TEMPO, 80.0, 120.0),
+            (sampler::STRETCH, 0.0, 1.0),
+        ];
+        for (param, first, then) in steps {
+            for (command, kept) in [("start", 2.5..5.0), ("end", 1.0..2.5)] {
+                let mut s = later_clip(4 * BEAT, &[(sampler::LOOP, 1.0), (sampler::TEMPO, 90.0)]);
+                let channel = s.project.channels.last().unwrap().id;
+                automate(&mut s, Target::ChannelParam { channel, param }, &[(0, first), (2 * BEAT, then)]);
+                let (whole, edge) = (s.project.clips[0].clone(), 5 * BEAT / 2);
+                let cut = if command == "start" { s.trim_start(&whole, edge, 1) } else { s.trim_end(&whole, edge, 1) };
+                assert_keeps(&mut s, cut, kept, &format!("the {command}, parameter {param}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_right_at_its_start_comes_too_late_for_a_reversed_clip_trimmed_or_not() {
+        let mut s = later_clip(2 * BEAT, &[]);
+        let channel = s.project.channels.last().unwrap().id;
+        let plain = played(&s);
+        automate(&mut s, Target::ChannelPitch { channel }, &[(0, 0.0), (BEAT, 12.0)]);
+        assert!(difference(&s, &plain, 1.0..3.0) < 0.001);
+        let cut = s.trim_start(&s.project.clips[0], 2 * BEAT, 1);
+        assert_keeps(&mut s, cut, 2.0..3.0, "trimmed");
+    }
+
+    #[test]
+    fn a_start_grows_no_further_than_leaves_the_rest_as_it_was() {
+        let looped = |mode: f32| vec![(sampler::LOOP, mode), (sampler::LOOP_START, 0.2), (sampler::LOOP_END, 0.5)];
+        for (params, start) in [(looped(1.0), 49), (looped(2.0), BEAT), (vec![(sampler::ENV_DELAY, 0.25)], BEAT), (vec![], 0)] {
+            let mut s = later_clip(BEAT, &params);
+            let grown = s.trim_start(&s.project.clips[0], 0, 1);
+            assert_eq!((grown.start, grown.end()), (start, 2 * BEAT), "{params:?}");
+            assert_keeps(&mut s, grown.clone(), 1.3..2.0, &format!("{params:?}"));
+            // What it plays past its old end goes on from there.
+            let (short, long) = (s.trim_start(&grown, 3 * BEAT / 2, 1), s.trim_end(&grown, 6 * BEAT, 1));
+            assert_eq!(s.trim_start(&short, 0, 1), grown);
+            s.edit().clips[0] = long.clone();
+            let cut = s.trim_start(&long, 5 * BEAT / 4, 1);
+            assert_keeps(&mut s, cut, 1.25..1.4, &format!("{params:?}, longer"));
+        }
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_of_a_sampler_that_starts_late_still_ends_late() {
+        let mut s = later_clip(2 * BEAT, &[(sampler::ENV_DELAY, 0.25)]);
+        let cut = s.trim_start(&s.project.clips[0], 5 * BEAT / 2, 1);
+        // A quarter of a beat late, its last sound comes after the clip's end.
+        assert_keeps(&mut s, cut, 2.5..3.1, "with a delay");
+    }
+
+    #[test]
+    fn a_loop_that_a_frame_ends_right_at_is_not_silenced_by_a_trim() {
+        let mut s = looping_clip(4 * BEAT, &[]);
+        // An octave up, a frame plays 5/3 of the sample's: rounding noise away from its first.
+        let sound = (0..15_863).map(|i| 0.5 * i as f32 / 15_863.0).collect();
+        s.add_sample("take.wav", AudioBuffer { sample_rate: 8000, channels: vec![sound] });
+        s.edit().channels.last_mut().unwrap().pitch = 12.0;
+        let cut = s.trim_start(&s.project.clips[0], 5 * BEAT / 2, 1);
+        assert_keeps(&mut s, cut, 2.5..4.0, "two rounds in");
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_has_an_offset_of_its_own() {
+        let mut s = reversed_clip(3 * BEAT);
+        let channel = s.project.channels.last().unwrap().id;
+        automate(&mut s, Target::ChannelPitch { channel }, &[(0, 0.0), (BEAT / 2, 12.0)]);
         let whole = s.project.clips[0].clone();
-        let shape = |clip: Clip| (clip.start, clip.len, clip.offset);
-        // One tick of sound is left there, and a clip that short is only made where it may be.
-        assert_eq!(shape(s.trim_start(&whole, 3 * BEAT - 1, 1)), (3 * BEAT - 1, 1, 0));
-        assert_eq!(shape(s.trim_start(&whole, 3 * BEAT - 1, BEAT)), (2 * BEAT, BEAT, 0));
-        // From the end of the sound on, silence as long as the clip still is.
-        assert_eq!(shape(s.trim_start(&whole, 3 * BEAT, BEAT)), (3 * BEAT, BEAT, 3 * BEAT));
-        // Where that would be before the clip's start, the clip stays as it is.
-        assert_eq!(s.trim_start(&whole, 1, 3 * BEAT), whole);
-        // A sound shorter than the least a clip may be cannot be cut into.
-        s.edit().channels.last_mut().unwrap().pitch = 24.0;
-        assert_eq!(s.trim_start(&whole, BEAT / 4, BEAT), whole);
+        let middle = s.trim_end(&s.trim_start(&whole, BEAT, 1), 2 * BEAT, 1);
+        assert!(middle.audio.untrimmed.is_some() && middle.offset == 0);
+        // It plays the middle second of three.
+        assert_eq!((s.own_offset(&middle), s.own_offset(&whole)), (BEAT, 0));
+    }
+
+    #[test]
+    fn a_reversed_clip_plays_the_rest_where_it_was_in_the_region_a_curve_gives_it() {
+        let mut s = reversed_clip(4 * BEAT);
+        let channel = s.project.channels.last().unwrap().id;
+        automate(&mut s, Target::ChannelParam { channel, param: sampler::END }, &[(0, 0.5)]);
+        // Half of the sample is over after a beat and a half: only silence goes.
+        let before = played(&s);
+        let cut = s.trim_end(&s.project.clips[0], 2 * BEAT, BEAT);
+        s.edit().clips[0] = cut;
+        assert!(difference(&s, &before, 0.0..1.5) < 0.001);
+    }
+
+    #[test]
+    fn a_reversed_clip_whose_sampler_starts_late_and_at_random_plays_the_rest_where_it_was() {
+        let mut s = reversed_clip(3 * BEAT);
+        load(&mut s, 3 * RATE as usize);
+        let sampler = &mut s.edit().channels.last_mut().unwrap().plugin;
+        assert!([(sampler::ENV_DELAY, 0.25), (sampler::RANDOM_START, 0.2), (sampler::DETUNE, 50.0)].iter().all(|&(param, value)| sampler.set(param, value)));
+        let (whole, before) = (s.project.clips[0].clone(), played(&s));
+        for (cut, kept) in [(s.trim_start(&whole, BEAT, 1), 1.0..1.8), (s.trim_end(&whole, BEAT, 1), 0.3..1.0)] {
+            s.edit().clips[0] = cut;
+            assert!(difference(&s, &before, kept) < 0.01, "{:?}", s.project.clips[0]);
+        }
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_plays_the_same_reopened_or_cut_in_two() {
+        let mut s = looping_clip(4 * BEAT, &[]);
+        load(&mut s, 3 * RATE as usize);
+        trim(&mut s, "playlist.cursorStartLater", 0);
+        let before = played(&s);
+        let saved = serde_json::to_string(&*s.project).unwrap();
+        assert_eq!(serde_json::from_str::<loopcraft_project::Project>(&saved).unwrap().clips, s.project.clips);
+        run(&mut s, "playlist.split", json!({"clips": [0], "tick": 2 * BEAT}));
+        assert_eq!(s.project.clips.len(), 2);
+        // (The first part rings out into the second, as any clip does.)
+        for beats in [1.0..2.0, 2.05..4.0] {
+            let off = difference(&s, &before, beats.clone());
+            assert!(off < 0.001, "{beats:?}: {off}, {:?}", s.project.clips);
+        }
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_turned_around_or_stretched_plays_its_part_of_the_sample() {
+        let mut s = reversed_clip(4 * BEAT);
+        // Of three seconds and a silent one, the last two of sound stay.
+        trim(&mut s, "playlist.cursorStartLater", 0);
+        let [_, second, first, _] = heard(&s);
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "stretch": 0.5, "resample": true}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[0].len), (BEAT, 3 * BEAT / 2));
+        let out = played(&s);
+        let loudest = |from: usize, to: usize| out[from * RATE as usize / 10..to * RATE as usize / 10].iter().fold(0.0_f32, |top, x| top.max(x.abs()));
+        assert!((loudest(11, 14) - second).abs() < 0.01 && (loudest(16, 19) - first).abs() < 0.01 && loudest(21, 25) < 0.001);
+        run(&mut s, "edit.step", json!({"steps": -1}));
+        trim(&mut s, "playlist.cursorEndEarlier", BEAT);
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": false}));
+        assert_heard(&s, [0.0, first, second, 0.0]);
+        assert_eq!(s.project.clips[0].audio.untrimmed, None);
+    }
+
+    #[test]
+    fn a_start_trimmed_near_the_end_of_the_sound_keeps_the_last_of_it_and_the_clips_end() {
+        let mut s = reversed_clip(4 * BEAT);
+        // One tick of sound is left after the first beat.
+        s.add_sample("take.wav", AudioBuffer { sample_rate: RATE, channels: vec![vec![0.2; 97 * TICK]] });
+        let (whole, before) = (s.project.clips[0].clone(), played(&s));
+        for least in [1, BEAT] {
+            let cut = s.trim_start(&whole, BEAT, least);
+            assert_eq!((cut.start, cut.end()), (BEAT, whole.end()));
+            s.edit().clips[0] = cut;
+            let (after, tick) = (played(&s), 96 * TICK..97 * TICK);
+            // (Its first half is the fade in at the cut.)
+            assert!(tick.skip(TICK / 2).all(|i| before[i] > 0.1 && (before[i] - after[i]).abs() < 0.001));
+        }
     }
 
     #[test]
@@ -472,17 +672,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reversed_clip_whose_sound_is_trimmed_off_its_start_stays_silent() {
+    fn a_reversed_clip_whose_sound_is_trimmed_off_its_start_is_silent_until_it_grows_back() {
         let mut s = reversed_clip(4 * BEAT);
         // Three octaves up, the sample is over within the first beat.
         s.edit().channels.last_mut().unwrap().pitch = 36.0;
+        let whole = s.project.clips[0].clone();
         trim(&mut s, "playlist.cursorStartLater", 0);
-        let clip = s.project.clips[0].clone();
-        assert_eq!((clip.start, clip.len), (BEAT, 3 * BEAT));
+        assert_eq!((s.project.clips[0].start, s.project.clips[0].len), (BEAT, 3 * BEAT));
         assert_heard(&s, [0.0; BEATS]);
         trim(&mut s, "playlist.cursorStartEarlier", BEAT);
-        assert_eq!((s.project.clips[0].start, s.project.clips[0].len), (0, 4 * BEAT));
-        assert_heard(&s, [0.0; BEATS]);
+        assert_eq!(s.project.clips[0], whole);
     }
 
     /// A reversed clip as long as `reversed_clip` of a sampler that loops as `params` say.
@@ -491,12 +690,6 @@ mod tests {
         let sampler = &mut s.edit().channels.last_mut().unwrap().plugin;
         assert!(sampler.set(sampler::LOOP, 1.0) && params.iter().all(|&(param, value)| sampler.set(param, value)));
         s
-    }
-
-    /// The start, length and offset of the clip with its start moved to `to`.
-    fn started_at(s: &Session, to: Tick) -> (Tick, Tick, Tick) {
-        let clip = s.trim_start(&s.project.clips[0], to, 1);
-        (clip.start, clip.len, clip.offset)
     }
 
     #[test]
@@ -517,25 +710,20 @@ mod tests {
     }
 
     #[test]
-    fn a_start_trimmed_to_where_a_round_begins_keeps_every_round_after_it() {
-        let s = looping_clip(9 * BEAT, &[]);
-        assert_eq!(started_at(&s, 3 * BEAT), (3 * BEAT, 6 * BEAT, 0));
-        assert_eq!(started_at(&s, 6 * BEAT), (6 * BEAT, 3 * BEAT, 0));
-        // Inside a round, the rest of it stays.
-        assert_eq!(started_at(&s, 4 * BEAT), (4 * BEAT, 2 * BEAT, 0));
-        // (4/3 is a hair more or less in the clip's 32 bits: that is no round of its own.)
-        let mut s = looping_clip(3 * BEAT, &[]);
-        run(&mut s, "playlist.clipProps", json!({"clip": 0, "len": 4 * BEAT}));
-        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 8 * BEAT}));
-        assert_eq!(started_at(&s, 4 * BEAT), (4 * BEAT, 4 * BEAT, 0));
-    }
-
-    #[test]
-    fn a_start_is_trimmed_no_further_than_the_first_round_where_the_next_are_unlike_it() {
-        for params in [(sampler::LOOP, 2.0), (sampler::CROSSFADE, 500.0), (sampler::LOOP_START, 0.5)] {
-            let s = looping_clip(6 * BEAT, &[params]);
-            assert_eq!(started_at(&s, BEAT), (BEAT, 2 * BEAT, 0));
-            assert!(started_at(&s, 4 * BEAT).0 < 3 * BEAT);
+    fn a_start_trimmed_anywhere_in_a_loop_keeps_every_round_after_it() {
+        let loops = [(sampler::LOOP, 1.0), (sampler::LOOP, 2.0), (sampler::CROSSFADE, 500.0), (sampler::LOOP_START, 0.5)];
+        for (param, pitch) in loops.into_iter().flat_map(|param| [(param, 0.0), (param, 5.0)]) {
+            let mut s = looping_clip(9 * BEAT, &[param]);
+            load(&mut s, 3 * RATE as usize);
+            s.edit().channels.last_mut().unwrap().pitch = pitch;
+            let (whole, before) = (s.project.clips[0].clone(), played(&s));
+            for start in [1, 3, 4, 7] {
+                let cut = s.trim_start(&whole, start * BEAT, BEAT);
+                assert_eq!((cut.start, cut.end()), (start * BEAT, whole.end()));
+                s.edit().clips[0] = cut;
+                let off = difference(&s, &before, f64::from(start)..9.0);
+                assert!(off < 0.001, "{param:?} at {pitch} from beat {start} on: {off}");
+            }
         }
     }
 
@@ -552,30 +740,26 @@ mod tests {
     }
 
     #[test]
-    fn many_small_trims_of_a_pitched_reversed_clip_play_what_one_does() {
-        let trimmed = |times: Tick, step: Tick| {
+    fn many_small_trims_play_what_one_does() {
+        // (28,780 and 28,850 frames end between two ticks.)
+        for (frames, pitch) in [(3 * RATE as usize, -12.0), (28_780, 5.0), (28_850, -5.0)] {
             let mut s = reversed_clip(4 * BEAT);
-            s.edit().channels.last_mut().unwrap().pitch = -12.0;
-            for _ in 0..times {
-                run(&mut s, "playlist.cursorEndEarlier", json!({"tick": 0, "track": 0, "step": step}));
+            load(&mut s, frames);
+            s.edit().channels.last_mut().unwrap().pitch = pitch;
+            let (whole, before) = (s.project.clips[0].clone(), played(&s));
+            for edge in [2 * BEAT, 2 * BEAT + 1, BEAT] {
+                let ends = (edge..whole.end()).rev().fold(whole.clone(), |clip, to| s.trim_end(&clip, to, 1));
+                let starts = (1..=edge).fold(whole.clone(), |clip, to| s.trim_start(&clip, to, 1));
+                for (cut, small) in [(s.trim_end(&whole, edge, 1), ends), (s.trim_start(&whole, edge, 1), starts)] {
+                    assert_eq!((cut.start, cut.len), (small.start, small.len));
+                    let kept = f64::from(cut.start) / f64::from(BEAT)..f64::from(cut.end()) / f64::from(BEAT);
+                    for clip in [cut, small] {
+                        s.edit().clips[0] = clip;
+                        let off = difference(&s, &before, kept.clone());
+                        assert!(off < 0.001, "{frames} frames at {pitch}: {off}, {:?}", s.project.clips[0]);
+                    }
+                }
             }
-            s.project.clips[0].clone()
-        };
-        assert_eq!(trimmed(BEAT, 1), trimmed(1, BEAT));
-        assert_eq!(trimmed(BEAT - 1, 1), trimmed(1, BEAT - 1));
-    }
-
-    #[test]
-    fn small_trims_of_a_sample_that_ends_between_two_ticks_play_what_one_does() {
-        let mut s = reversed_clip(4 * BEAT);
-        // 287.8 ticks at 60 BPM, a fourth up.
-        s.add_sample("short.wav", AudioBuffer { sample_rate: RATE, channels: vec![vec![0.2; 28_780]] });
-        let channel = s.edit().channels.last_mut().unwrap();
-        (channel.plugin.sample, channel.pitch) = ("short.wav".into(), 5.0);
-        let whole = s.project.clips[0].clone();
-        for end in [2 * BEAT, 2 * BEAT + 1, BEAT] {
-            let small = (end..whole.end()).rev().fold(whole.clone(), |clip, to| s.trim_end(&clip, to, 1));
-            assert_eq!(small, s.trim_end(&whole, end, 1));
         }
     }
 

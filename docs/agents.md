@@ -176,7 +176,7 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 | `playlist.quantizeClips` | `clips`, `zoom?`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's); Line's grid follows `zoom` (the playlist's points a tick), else it is beats. Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
-| `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
+| `playlist.setClip` | `offset` slides what a clip plays under it (slip editing). `untrimmed` (`{lead, len}` in ticks, or null) is the whole backwards play that a trimmed reversed clip is a part of, begun `lead` ticks before it |
 | `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
 
 A stretched clip plays a copy made on a worker (an offline render — an export, a bounce — always has

@@ -4,7 +4,7 @@
 use loopcraft_audio::ticks_to_secs;
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, NOTE_COLORS, Note, Pattern,
-    Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track,
+    Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track, Untrimmed,
 };
 use serde_json::{Value, json};
 
@@ -258,7 +258,7 @@ pub const CORE: &[Command] = &[
         "Change clip",
         "",
         "",
-        "clip, track?, start?, len?, offset?, muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern)",
+        "clip, track?, start?, len?, offset?, untrimmed? ({lead, len} in ticks: the whole play a trimmed reversed clip is a part of, null for none), muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern)",
         playlist_set_clip,
     ),
     cmd("playlist.removeClip", "Delete clip", "", "", "clip", playlist_remove_clip),
@@ -1050,6 +1050,9 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = tick(p, "offset") {
         clip.offset = v;
     }
+    if let Some(whole) = p.get("untrimmed") {
+        clip.audio.untrimmed = untrimmed(whole, &clip)?;
+    }
     if let Some(v) = tick(p, "len") {
         clip.len = v.max(1);
         if matches!(clip.source, ClipSource::Automation { .. }) {
@@ -1063,6 +1066,17 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     }
     *s.edit().clips.get_mut(i).ok_or_else(|| missing("clip", i))? = clip;
     Ok(Value::Null)
+}
+
+fn untrimmed(value: &Value, clip: &Clip) -> Result<Option<Untrimmed>> {
+    let whole: Option<Untrimmed> = serde_json::from_value(value.clone()).map_err(|e| Error::BadParam(format!("'untrimmed': {e}")))?;
+    if whole.is_some() && !clip.plays_backwards() {
+        return Err(Error::BadParam("'untrimmed' is for reversed audio clips".into()));
+    }
+    if whole.is_some_and(|whole| !whole.in_range()) {
+        return Err(Error::BadParam("'untrimmed' is out of range".into()));
+    }
+    Ok(whole)
 }
 
 fn playlist_remove_clip(s: &mut Session, p: &Value) -> Result<Value> {
