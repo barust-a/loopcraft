@@ -455,22 +455,24 @@ fn reversed_rig(len: u32) -> crate::rig::Rig {
     crate::rig::Rig::with(session, 0.1)
 }
 
-/// Drags from `edge` some beats along and back with `modifiers` held, and lets go.
-fn drag_and_back(rig: &mut crate::rig::Rig, edge: Pos2, beats: f32, modifiers: Modifiers) {
+/// Drags from `edge` some beats along and back, and lets go: in the frame the pointer returns in, or after it.
+fn drag_and_back(rig: &mut crate::rig::Rig, edge: Pos2, beats: f32, same_frame: bool) {
     let whole = rig.app().session.project.clips[0].clone();
     let inside = edge + vec2(beats * 96.0 * rig.app().playlist.px_per_tick(), 0.0);
-    let button = |pressed| egui::Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed, modifiers };
-    rig.h.event(egui::Event::ModifiersChanged(modifiers));
+    let button = |pressed| egui::Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     for event in [egui::Event::PointerMoved(edge), button(true), egui::Event::PointerMoved(inside)] {
         rig.h.event(event);
         rig.frames(2);
     }
     assert_ne!(rig.app().session.project.clips[0], whole, "the drag trims it");
-    for event in [egui::Event::PointerMoved(edge), button(false), egui::Event::ModifiersChanged(Modifiers::NONE)] {
-        rig.h.event(event);
+    // (The harness would give each event it is handed a frame of its own.)
+    rig.h.input_mut().events.push(egui::Event::PointerMoved(edge));
+    if !same_frame {
         rig.frames(2);
     }
-    assert_eq!(rig.app().session.project.clips[0], whole);
+    rig.h.input_mut().events.push(button(false));
+    rig.frames(2);
+    assert_eq!(rig.app().session.project.clips[0], whole, "let go in the same frame: {same_frame}");
 }
 
 #[test]
@@ -523,13 +525,15 @@ fn a_trimmed_reversed_clip_slips_over_what_was_cut_off() {
 
 #[test]
 fn dragging_an_edge_out_and_back_restores_a_reversed_clip() {
-    let mut longer_than_its_sample = reversed_rig(384);
-    let start = longer_than_its_sample.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
-    drag_and_back(&mut longer_than_its_sample, start, 1.0, Modifiers::NONE);
-    // Alt lets go of the grid, which this clip's end lies off.
-    let mut off_the_grid = reversed_rig(208);
-    let end = off_the_grid.rect("playlist.clip.0").right_bottom() + vec2(-2.0, -8.0);
-    drag_and_back(&mut off_the_grid, end, -1.0, Modifiers::ALT);
+    for same_frame in [false, true] {
+        let mut longer_than_its_sample = reversed_rig(384);
+        let start = longer_than_its_sample.rect("playlist.clip.0").left_bottom() + vec2(2.0, -8.0);
+        drag_and_back(&mut longer_than_its_sample, start, 1.0, same_frame);
+        // Its end lies between two grid lines.
+        let mut off_the_grid = reversed_rig(208);
+        let end = off_the_grid.rect("playlist.clip.0").right_bottom() + vec2(-2.0, -8.0);
+        drag_and_back(&mut off_the_grid, end, -1.0, same_frame);
+    }
 }
 
 #[test]

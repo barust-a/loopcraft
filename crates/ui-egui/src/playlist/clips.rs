@@ -372,7 +372,7 @@ pub(super) fn events(
     // on another row then moves the same clips under the horizontal edit's
     // undo key. Group headers and space off the stack take no drops.
     let destination = event.pointer.and_then(|at| rows.iter().find(|row| row.visible.y_range().contains(at.y))).map(|row| row.track);
-    clip_edits(app, &event.clip, stretch_min, destination);
+    clip_edits(app, ctx, &event.clip, stretch_min, destination);
     lay(app, event, track, ctx);
     let on_track = |id: ClipId| Some(id.0 as usize).filter(|i| project.clips.get(*i).is_some_and(|clip| clip.track == track));
     // Mute owns pointer presses as a cross-track sweep. Its remaining single-clip
@@ -520,10 +520,10 @@ fn lay(app: &mut LoopcraftApp, event: &TrackEvent, track: usize, ctx: &egui::Con
 /// Applies the moves and edge trims a row reported as the steps of their gesture (one undo step
 /// per gesture). An edit carries its shift since the press, so each step applies the part not
 /// yet applied (`Playlist::dragged`). STR or Shift on either edge of an audio clip stretches what it plays.
-fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min: u32, destination: Option<TrackId>) {
+fn clip_edits(app: &mut LoopcraftApp, ctx: &egui::Context, edits: &EditEvents<ClipEdit>, stretch_min: u32, destination: Option<TrackId>) {
     let dropped = destination.filter(|_| edits.committed().is_some());
     for (edit, key) in gesture::steps(edits, "clip") {
-        if reversed_edit(app, &edit, key.as_deref()) {
+        if reversed_edit(app, ctx, &edit, key.as_deref()) {
             continue;
         }
         let (done_t, done_k, mut stretch_from) = match (&key, &app.playlist.dragged) {
@@ -606,14 +606,17 @@ fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min:
 }
 
 /// Applies a trim or a slip of a reversed clip, worked out from what it was at the press, so that a
-/// drag out and back leaves it as it was. Whether `edit` was one.
-fn reversed_edit(app: &mut LoopcraftApp, edit: &ClipEdit, key: Option<&str>) -> bool {
+/// drag out and back leaves it as it was, also off the grid. Whether `edit` was one.
+fn reversed_edit(app: &mut LoopcraftApp, ctx: &egui::Context, edit: &ClipEdit, key: Option<&str>) -> bool {
     let (ClipEdit::Trim { clip, .. } | ClipEdit::Slip { clip, .. }) = edit else { return false };
     let index = clip.0 as usize;
     let Some(now) = app.session.project.clips.get(index).filter(|clip| clip.plays_backwards()) else { return false };
     let held = app.playlist.dragged.as_ref().filter(|held| Some(held.key.as_str()) == key).and_then(|held| held.reversed_from.clone());
-    let whole = held.unwrap_or_else(|| now.clone());
+    let (origin, pointer) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+    let spot = |pos: Option<Pos2>| pos.map(|pos| (pos.x, app.playlist.view.start));
+    let (whole, pressed) = held.unwrap_or_else(|| (now.clone(), spot(origin)));
     let Some(cut) = reversed_cut(&app.session, &whole, edit) else { return false };
+    let cut = if pressed.is_some() && pressed == spot(pointer) { whole.clone() } else { cut };
     if cut == *now {
         return true;
     }
@@ -622,7 +625,7 @@ fn reversed_edit(app: &mut LoopcraftApp, edit: &ClipEdit, key: Option<&str>) -> 
         params["drag"] = json!(key);
     }
     if app.clip_command("playlist.setClip", params).is_some() {
-        app.playlist.dragged = key.map(|key| ClipDrag { key: key.into(), ticks: 0, tracks: 0, stretch_from: None, reversed_from: Some(whole) });
+        app.playlist.dragged = key.map(|key| ClipDrag { key: key.into(), ticks: 0, tracks: 0, stretch_from: None, reversed_from: Some((whole, pressed)) });
     }
     true
 }

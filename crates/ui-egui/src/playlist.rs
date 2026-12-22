@@ -310,9 +310,12 @@ struct ClipDrag {
     tracks: i64,
     /// A speed limit can keep a stretched clip longer than the request.
     stretch_from: Option<u32>,
-    /// The reversed clip at the press: its trims and slips are worked out from it.
-    reversed_from: Option<loopcraft_project::Clip>,
+    /// The reversed clip at the press, which its trims and slips are worked out from, and where that was.
+    reversed_from: Option<(loopcraft_project::Clip, Option<PointerSpot>)>,
 }
+
+/// How far across the screen the pointer is, and the time the view starts at.
+type PointerSpot = (f32, craft::time::Tick);
 
 /// What the playlist keeps between passes.
 pub(crate) struct View {
