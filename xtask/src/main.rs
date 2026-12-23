@@ -1,4 +1,4 @@
-//! Developer tasks: `cargo xtask <ci | layers | assets | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico | icns>`.
+//! Developer tasks: `cargo xtask <ci | lint | layers | assets | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico | icns>`.
 
 mod icons;
 
@@ -241,10 +241,10 @@ fn version(new: Option<&str>) -> Outcome {
     Ok(())
 }
 
-fn ci() -> Outcome {
+/// Every check but the tests, which CI splits over several runners (`.github/workflows/ci.yml`).
+fn lint() -> Outcome {
     run("cargo", &["fmt", "--all", "--check"])?;
     run("cargo", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
-    run("cargo", &["test", "--workspace"])?;
     layers()?;
     assets()?;
     wasm()?;
@@ -252,10 +252,16 @@ fn ci() -> Outcome {
     manual(true)
 }
 
+fn ci() -> Outcome {
+    lint()?;
+    run("cargo", &["test", "--workspace"])
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("ci") => ci(),
+        Some("lint") => lint(),
         Some("layers") => layers(),
         Some("assets") => assets(),
         Some("wasm") => wasm(),
@@ -263,7 +269,10 @@ fn main() {
         Some("manual") => manual(args.get(1).is_some_and(|a| a == "--check")),
         Some("version") => version(args.get(1).map(String::as_str)),
         Some(format @ ("ico" | "icns")) => icons::run(format, args.get(1..).unwrap_or_default()),
-        _ => Err("usage: cargo xtask <ci | layers | assets | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico|icns <out> <in.png>…>".into()),
+        _ => {
+            Err("usage: cargo xtask <ci | lint | layers | assets | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico|icns <out> <in.png>…>"
+                .into())
+        }
     };
     if let Err(e) = result {
         eprintln!("{e}");
