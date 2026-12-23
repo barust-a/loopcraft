@@ -746,6 +746,7 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
             .room_for("+88.8")
             .frame(craft::ui::buttons::ButtonFrame::Dropdown)
             .tight()
+            .text_role(TypeRole::Mono)
             .sizing(Sizing::FillWidth)
             .variant(look)
             .automation_key(id("peak"))

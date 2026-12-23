@@ -34,7 +34,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::focus::FocusRequest;
-use craft::ui::style::SurfaceKind;
+use craft::ui::style::{SurfaceKind, TypeRole};
 use craft::ui::tabs::{Tab as TabFace, TabKind, TabStrip};
 use craft::ui::text::TextField;
 use egui::{Ui, vec2};
@@ -373,6 +373,7 @@ fn footer_controls(inputs: &mut FooterInputs<'_>, ui: &mut Ui) {
             // keyboard works again. The host clears the committed query below.
             let mut field = TextField::search("Search", bind_tracked!(app.browser.query))
                 .compact()
+                .role(TypeRole::Body)
                 .keeps_on_escape()
                 .look(craft::ui::text::FieldLook::Quiet)
                 .placeholder("Search…")

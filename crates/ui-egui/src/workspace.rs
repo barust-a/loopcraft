@@ -120,10 +120,13 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let mut open = true;
         let window_shown = widgets::tool_window(key, title, &mut open).first_place(middle, Align2::CENTER_CENTER);
         let window_shown = if window == Window::Plugins { window_shown.least_width(LeastWidth::TableDialog) } else { window_shown };
-        let shown = window_shown.show(ui, |ui, _| match window {
-            Window::Files => file_settings::body(app, ui),
-            Window::Plugins => plugin_manage::body(app, ui),
-            Window::Background => background(app, ui),
+        let shown = window_shown.show(ui, |ui, _| {
+            let body = if window == Window::Plugins { widgets::fine().fill_width() } else { widgets::fine() };
+            body.show(ui, |ui, _| match window {
+                Window::Files => file_settings::body(app, ui),
+                Window::Plugins => plugin_manage::body(app, ui),
+                Window::Background => background(app, ui),
+            })
         });
         open &= !app.escaped(ui.ctx(), shown.output.response.id);
         // A body that switched to another window leaves the switch standing.
@@ -159,7 +162,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if app.session.perform.on {
         let mut open = true;
         let window = widgets::tool_window("perform", "Performance", &mut open).first_place(room.min + PERFORM_AT, Align2::LEFT_TOP);
-        let shown = window.show(ui, |ui, _| perform::body(app, ui));
+        let shown = window.show(ui, |ui, _| widgets::fine().show(ui, |ui, _| perform::body(app, ui)));
         open &= !app.escaped(ui.ctx(), shown.output.response.id);
         // Performance mode is the session's: closing its window turns it off, as the menu does.
         if !open {

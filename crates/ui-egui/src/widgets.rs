@@ -10,7 +10,7 @@ use craft::ui::contract::overlay::Opener;
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, Bind, Common, Component, Container, ContainerProps, Cx, Entry, Focus as _, Gap, MemoProps, MemoView, Pad, Politeness, Props as _, Role, Show as _,
-    Sizing,
+    ShowContainer as _, Sizing, ThemeScope,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Divider;
@@ -287,12 +287,19 @@ pub(crate) fn snap_picker(ui: &mut Ui, key: &str, main: Snap, local: Option<Snap
         .chain(SNAPS.iter().enumerate().map(|(n, snap)| Entry::new(n + 1, snap.label()).key((n + 1).to_string())))
         .collect();
     let current = local.and_then(|snap| SNAPS.iter().position(|s| *s == snap)).map_or(0, |at| at + 1);
-    let picked = Select::new("Snap", Bind::given(current), &entries)
-        .lists_every_option()
-        .automation_key(key.to_owned())
-        .tooltip("Snap in this window: a grid of its own, or Main to follow the toolbar's")
-        .show(ui);
-    picked.value().map(|n| n.checked_sub(1).and_then(|at| SNAPS.get(at)).copied())
+    let picked = fine()
+        .show(ui, |ui, _| {
+            Select::new("Snap", Bind::given(current), &entries)
+                .lists_every_option()
+                .automation_key(key.to_owned())
+                .tooltip("Snap in this window: a grid of its own, or Main to follow the toolbar's")
+                .show(ui)
+                .value()
+                .copied()
+        })
+        .inner
+        .flatten();
+    picked.map(|n| n.checked_sub(1).and_then(|at| SNAPS.get(at)).copied())
 }
 
 /// `window` opening `controls` controls wide and high, and resizable from there: what it lists comes and goes
@@ -302,14 +309,29 @@ pub(crate) fn opening<'a>(window: Dialog<'a>, ui: &Ui, controls: egui::Vec2) -> 
     window.overlay(|layer| layer.fit(OverlayFit::Resizable).size(size))
 }
 
+/// What a tool window holds, lettered a step smaller than the desk.
+pub(crate) fn fine() -> Stack<'static> {
+    built_apart(|| Stack::new().theme(crate::theme::fine(ThemeScope::new())))
+}
+
 /// The inset a tool window's lists and controls stand in.
 pub(crate) fn inset() -> Stack<'static> {
-    built_apart(|| Stack::new().surface(SurfaceKind::Canvas).pad(Pad::Control))
+    fine().surface(SurfaceKind::Canvas).pad(Pad::Control)
 }
 
 /// The inset a picker's lists stand in, the chosen row in the accent.
 pub(crate) fn picker_inset(ui: &Ui) -> Stack<'static> {
-    built_apart(|| Stack::new().theme(crate::theme::Part::Picker.scope(ui)).surface(SurfaceKind::Canvas).pad(Pad::Control))
+    picker_stack(crate::theme::Part::Picker.scope(ui))
+}
+
+/// The inset of the plugin picker: its tiles letter a plugin's name as a title, which the roomier density has at the
+/// size of a control's text.
+pub(crate) fn plugin_inset(ui: &Ui) -> Stack<'static> {
+    picker_stack(crate::theme::Part::Picker.scope(ui).density(craft::theme::Size::Comfortable))
+}
+
+fn picker_stack(scope: ThemeScope) -> Stack<'static> {
+    built_apart(|| Stack::new().theme(crate::theme::fine(scope)).surface(SurfaceKind::Canvas).pad(Pad::Control))
 }
 
 /// A tool window as all of them are: modeless (the workspace behind it stays live), titled `title`,

@@ -67,8 +67,8 @@ fn sizes() -> Arc<AppSizes> {
 }
 
 /// The font stack with the app face and the craft faces, for `embed::install`. Dense panels need
-/// narrow letters, so Roboto Condensed leads the interface family; the same variable face at its
-/// medium weight letters headers and displays.
+/// narrow letters, so Roboto Condensed leads the interface family, small readouts
+/// (`TypeRole::Mono`) included; the same variable face at its medium weight letters headers and displays.
 // `Emoji` is `#[non_exhaustive]`: outside its crate it is built by assigning fields.
 #[allow(clippy::field_reassign_with_default)]
 pub fn fonts<'a>(scripts: &'a dyn LanguageScripts) -> UiFonts<'a> {
@@ -77,11 +77,9 @@ pub fn fonts<'a>(scripts: &'a dyn LanguageScripts) -> UiFonts<'a> {
     emoji.monochrome = noto_emoji();
     let mut medium = egui::FontData::from_static(UI_FONT);
     set_weight(&mut medium, 500);
-    let mut fonts = UiFonts::new(scripts).app_face("Roboto Condensed", egui::FontData::from_static(UI_FONT), &[FontRef::proportional()]).app_face(
-        "Roboto Condensed Medium",
-        medium,
-        &[FontRef::named(SEMIBOLD)],
-    );
+    let mut fonts = UiFonts::new(scripts)
+        .app_face("Roboto Condensed", egui::FontData::from_static(UI_FONT), &[FontRef::proportional(), FontRef::monospace()])
+        .app_face("Roboto Condensed Medium", medium, &[FontRef::named(SEMIBOLD)]);
     if let Some(icons) = emoji_icon_font() {
         fonts = fonts.app_face("emoji-icon-font", icons, &[FontRef::proportional()]);
     }
@@ -275,6 +273,12 @@ impl Part {
         });
         ThemeScope::new().theme(Arc::clone(part))
     }
+}
+
+/// `scope` with its body text and labels a step smaller than the desk's (`typography.message_body`): the forms and
+/// lists of the tool windows and pickers, and the desk's snap and scale selectors.
+pub(crate) fn fine(scope: ThemeScope) -> ThemeScope {
+    scope.message_box(true)
 }
 
 /// The scope of the theme's own colours, for what stands inside a [`Part`].

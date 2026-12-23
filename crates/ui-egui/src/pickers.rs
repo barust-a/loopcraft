@@ -130,11 +130,15 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, tool: Tool) {
     match tool {
-        Tool::Generators | Tool::Effects => in_use::body(app, ui, tool),
+        Tool::Generators | Tool::Effects => {
+            widgets::fine().show(ui, |ui, _| in_use::body(app, ui, tool));
+        }
         Tool::Performance => performance(app, ui),
         Tool::Toolbars => toolbars(app, ui),
         Tool::Log => log(app, ui),
-        Tool::Scripts => scripts::body(app, ui),
+        Tool::Scripts => {
+            widgets::fine().fill().show(ui, |ui, _| scripts::body(app, ui));
+        }
     }
 }
 
@@ -401,7 +405,7 @@ fn overlay(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .backdrop(Backdrop::Scrim)
                 .automation_key("picker.panel")
                 .show(ui, |ui, _| match picker {
-                    Picker::Plugin => widgets::picker_inset(ui).fill().show(ui, |ui, _| plugin_picker::show(app, ui)).inner.flatten(),
+                    Picker::Plugin => widgets::plugin_inset(ui).fill().show(ui, |ui, _| plugin_picker::show(app, ui)).inner.flatten(),
                     Picker::Project => {
                         let _ = TextField::new("Search", Bind::bound(&mut app.session.view.tools.search))
                             .placeholder("Search…")

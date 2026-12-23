@@ -681,7 +681,7 @@ fn channel_settings(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, inde
             if edit.clicked() {
                 app.exec("view.channelSettings", json!({}));
             }
-            Text::new(summary.clone()).elide(Elide::End).show(ui);
+            Text::new(summary.clone()).role(TypeRole::Label).elide(Elide::End).show(ui);
         });
     });
     if !open {
@@ -848,7 +848,7 @@ fn readings(app: &mut LoopcraftApp, ui: &mut Ui, at: (usize, usize), plugin: &Pl
             for (name, text, tone) in &cells {
                 let _ = Stack::new().gap(Gap::None).show(ui, |ui, _| {
                     Text::new(*name).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                    Text::new(text.clone()).role(TypeRole::Display).tone(*tone).show(ui);
+                    Text::new(text.clone()).role(TypeRole::Title).tone(*tone).show(ui);
                 });
             }
         });

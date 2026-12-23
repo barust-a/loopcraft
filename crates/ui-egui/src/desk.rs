@@ -51,7 +51,7 @@ use loopcraft_project::{MASTER_PITCH, STEP, TEMPO_RANGE};
 use serde_json::{Value, json};
 
 use crate::glyphs::Icon;
-use crate::theme::Part;
+use crate::theme::{Part, fine};
 use crate::toolbar::{WARN, cents};
 use crate::widgets::{built_apart, hash_of, kept, live_pass};
 use crate::{LoopcraftApp, gesture, menus, mixer, patterns};
@@ -972,8 +972,9 @@ fn row_two(app: &mut LoopcraftApp, ui: &mut Ui) {
     if app.chrome && !compact {
         rect.max.x = rect.max.x.max(ui.ctx().content_rect().right() - Env::of(ui).tokens.space.pad.chip);
     }
-    let well =
-        built_apart(|| Row::new().fill().theme(Part::Shallow.scope(ui)).surface(SurfaceKind::Well).pad(Pad::Control).pad_edges(PadEdges::Inline).center_line());
+    let well = built_apart(|| {
+        Row::new().fill().theme(fine(Part::Shallow.scope(ui))).surface(SurfaceKind::Well).pad(Pad::Control).pad_edges(PadEdges::Inline).center_line()
+    });
     on_whole_window(ui, |ui| {
         well.show_at(ui, rect, |ui, _| leave_room(app, ui, HINT));
     });

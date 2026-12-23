@@ -497,7 +497,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, middle: egui::Pos2) {
             );
         });
     });
-    let shown = window.show(ui, |ui, _| body(app, ui));
+    let shown = window.show(ui, |ui, _| crate::widgets::fine().fill().show(ui, |ui, _| body(app, ui)));
     open &= !app.escaped(ui.ctx(), shown.output.response.id);
     if reset.get() {
         app.exec("options.reset", json!({}));

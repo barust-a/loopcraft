@@ -1130,14 +1130,18 @@ pub(crate) fn tools(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
             piano.color = color_button(ui, set.color, widgets::srgba_of(ch.color).into());
         }
         snapped = widgets::snap_picker(ui, "piano.snap", main, set.snap);
-        Select::new("Channel", Bind::bound(&mut chosen), &channels)
-            .automation_key("piano.channel")
-            .tooltip("The channel being edited: pick another to edit its notes without leaving the piano roll")
-            .show(ui);
-        Select::new("Scale root", Bind::bound(&mut piano.root), &roots)
-            .automation_key("piano.scale.root")
-            .tooltip("Scale root: pick the key the scale starts on")
-            .show(ui);
+        widgets::fine().show(ui, |ui, _| {
+            Select::new("Channel", Bind::bound(&mut chosen), &channels)
+                .automation_key("piano.channel")
+                .tooltip("The channel being edited: pick another to edit its notes without leaving the piano roll")
+                .show(ui);
+        });
+        widgets::fine().show(ui, |ui, _| {
+            Select::new("Scale root", Bind::bound(&mut piano.root), &roots)
+                .automation_key("piano.scale.root")
+                .tooltip("Scale root: pick the key the scale starts on")
+                .show(ui);
+        });
     });
     if let Some(snap) = snapped {
         app.exec("piano.snap", json!({"snap": snap}));
@@ -1234,10 +1238,12 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     Bar::new("Piano roll options", BarKind::Tool).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
         // A body may run twice in a pass: only the last run's picks count.
         picks.clear();
-        Select::new("Scale", Bind::bound(&mut piano.scale), &kinds)
-            .automation_key("piano.scale.kind")
-            .tooltip("Scale highlight: pick a scale. Its notes light up on the keys and rows")
-            .show(ui);
+        widgets::fine().show(ui, |ui, _| {
+            Select::new("Scale", Bind::bound(&mut piano.scale), &kinds)
+                .automation_key("piano.scale.kind")
+                .tooltip("Scale highlight: pick a scale. Its notes light up on the keys and rows")
+                .show(ui);
+        });
         let snap = ToggleButton::new("Snap", Bind::bound(&mut piano.snap_to_scale))
             .automation_key("piano.scale.snap")
             .tooltip("Scale snap: notes drawn and moved land on the highlighted scale")
@@ -1257,11 +1263,13 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
             .automation_key("piano.ghosts.lock")
             .tooltip("Ghost lock: ghost notes cannot be grabbed. Unlocked, a click on one edits its channel")
             .show(ui);
-        Select::new("Stamp", Bind::bound(&mut piano.stamp), &stamps)
-            .automation_key("piano.stamp")
-            .lists_every_option()
-            .tooltip("Stamp: the draw tool lays down this chord, or a run up the highlighted scale, from the key you click")
-            .show(ui);
+        widgets::fine().show(ui, |ui, _| {
+            Select::new("Stamp", Bind::bound(&mut piano.stamp), &stamps)
+                .automation_key("piano.stamp")
+                .lists_every_option()
+                .tooltip("Stamp: the draw tool lays down this chord, or a run up the highlighted scale, from the key you click")
+                .show(ui);
+        });
         let opener = Button::new("View")
             .automation_key("piano.view")
             .tooltip("View: zoom to the pattern or the selection, keyboard range, key height, velocity shading")
