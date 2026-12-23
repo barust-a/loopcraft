@@ -271,7 +271,7 @@ impl Playhead {
             self.pos += self.step * ratio * frames;
             return;
         };
-        let mut lap = None;
+        let mut laps = [None; 2];
         for round in 0.. {
             // The frames until it is past the loop's edge, the last of them still inside.
             let up = self.step > 0.0;
@@ -298,12 +298,13 @@ impl Playhead {
                 self.pos = f64::NAN;
                 return;
             }
-            // From an end of the loop each lap is like the last; and without ever landing there,
-            // every lap is as long as the loop.
+            // From an end of the loop each lap is like the last one that left it the same way. Where
+            // none is found to repeat, every lap counts as long as the loop.
             if self.pos == a || self.pos == b - 1.0 {
-                match lap {
-                    Some((from, up, left)) if (from, up) == (self.pos, self.step > 0.0) => frames %= f64::max(left - frames, 1.0),
-                    _ => lap = Some((self.pos, self.step > 0.0, frames)),
+                let lap = &mut laps[usize::from(self.step > 0.0)];
+                match *lap {
+                    Some((from, left)) if from == self.pos => frames %= f64::max(left - frames, 1.0),
+                    _ => *lap = Some((self.pos, frames)),
                 }
             }
             if round == MAX_LAPS {
