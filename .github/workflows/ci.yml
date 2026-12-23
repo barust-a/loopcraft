@@ -30,6 +30,7 @@ jobs:
       # The tests run in 2 shards, and `gate (<os>)` passes only when both did. Shard 1 also runs the
       # other checks, so that result still covers them, and the doctests, which nextest skips. The
       # longest test takes about as long as half the suite, so more shards would not finish sooner.
+      cache-save-on-dispatch: true
       test-shards: 2
       shard-command: |
         if [ "$GATE_SHARD" = 1 ]; then
@@ -37,3 +38,19 @@ jobs:
           cargo test --workspace --doc --locked
         fi
         cargo nextest run --workspace --locked --no-fail-fast --partition "$NEXTEST_PARTITION"
+
+  before:
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      command: |
+        cargo fmt --all --check
+        cargo clippy --workspace --all-targets -- -D warnings
+        cargo test --workspace
+        cargo xtask layers && cargo xtask assets && cargo xtask wasm && cargo xtask parity --check && cargo xtask manual --check
+      # Same craft-fonts commit as release.yml and nightly.yml.
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev libasound2-dev
