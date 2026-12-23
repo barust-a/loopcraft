@@ -224,6 +224,19 @@ impl Rig {
         tree.key_of(tree.focused_key()).map(str::to_owned)
     }
 
+    /// The shapes the last frame painted, each with its clip, those of a replayed view among them.
+    pub fn painted(&self) -> Vec<egui::epaint::ClippedShape> {
+        fn unpack(painted: &egui::epaint::ClippedShape, out: &mut Vec<egui::epaint::ClippedShape>) {
+            let egui::Shape::PaintChunk(parts) = &painted.shape else { return out.push(painted.clone()) };
+            for part in parts.iter() {
+                unpack(&egui::epaint::ClippedShape { clip_rect: part.clip_rect.intersect(painted.clip_rect), ..part.clone() }, out);
+            }
+        }
+        let mut out = Vec::new();
+        self.h.output().shapes.iter().for_each(|painted| unpack(painted, &mut out));
+        out
+    }
+
     /// The value the control `key` tells (what a screen reader reads of it), of the last node with
     /// that key.
     pub fn value(&self, key: &str) -> Option<String> {

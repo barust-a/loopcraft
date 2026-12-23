@@ -317,6 +317,17 @@ struct ClipDrag {
 /// How far across the screen the pointer is, and the time the view starts at.
 type PointerSpot = (f32, craft::time::Tick);
 
+/// Clips held by the body of one of them: they follow the pointer over time and tracks.
+struct Carried {
+    clips: Vec<usize>,
+    /// The clip under the press, where it stood, and how far into it the press was.
+    clip: usize,
+    from: (u32, usize),
+    grab: f32,
+    /// The last place asked for, so a track that refuses the clips is asked once.
+    asked: Cell<(u32, usize)>,
+}
+
 /// What the playlist keeps between passes.
 pub(crate) struct View {
     sweep: widgets::Sweep,
@@ -329,6 +340,9 @@ pub(crate) struct View {
     stroke: StepStroke,
     held_drag: Option<pointers::Drag>,
     placed: Option<crate::gesture::Placement<(usize, u32)>>,
+    carried: Option<crate::gesture::Placement<Carried>>,
+    /// The lane's gesture `carried` took over: what the lane still reports of it is not applied.
+    taken: Option<craft::behavior::GestureId>,
     gesture: u64,
     focus_selection: bool,
     /// The track stack and visible clip lanes for the next frame's input.
@@ -382,6 +396,8 @@ impl Default for View {
             stroke: StepStroke::default(),
             held_drag: None,
             placed: None,
+            carried: None,
+            taken: None,
             gesture: 0,
             focus_selection: false,
             quantize_grid: None,
@@ -655,6 +671,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let playhead = song_mode.then(|| at(song_tick));
     let pinned = app.input_batched()
         || app.playlist.placed.is_some()
+        || app.playlist.carried.is_some()
         || app.playlist.sweep.pins_view(ui)
         || app.playlist.knife.pins_view(ui)
         || app.playlist.muting.pins_view(ui);
@@ -970,6 +987,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if let Some(out) = stack_out {
         let handled = pointers::apply(app, ui, &project, &rows, &out);
         lane_events(app, &project, &groups, &rows, out, stretch_min, handled);
+        pointers::carry(app, ui.ctx(), &rows);
     }
     if cursor_before != app.playlist.cursor {
         cursor_moved(app, &project, cursor_before, &*divisions, mods);
@@ -2215,6 +2233,43 @@ mod tests {
         rig.frames(3);
         assert!(rig.app().session.project.tracks[0].locked);
         assert_eq!(on_screen(&rig, "playlist.grid").left(), origin);
+    }
+
+    /// A clip held by its body is on the track under the pointer while the drag still runs, keeps
+    /// following back and forth, is one undo step, and goes back on Escape.
+    #[test]
+    fn a_dragged_clip_follows_the_pointer_across_tracks() {
+        for tool in ["select", "draw"] {
+            let mut session = Session::default();
+            session.view.browser = false;
+            session.execute("playlist.addClip", &json!({"start": 384})).unwrap();
+            let mut rig = Rig::with(session, 1.0 / 60.0);
+            let beat = rig.app().playlist.px_per_tick() * 96.0;
+            rig.click(&format!("playlist.tool.{tool}"));
+            let from = on_screen(&rig, &clip_key(0)).center();
+            let row = on_screen(&rig, "playlist.track1").center().y - on_screen(&rig, "playlist.track0").center().y;
+            let point = |(beats, tracks): (f32, f32)| json!({"x": from.x + beat * beats, "y": from.y + row * tracks});
+            let place = |rig: &Rig| clips(rig).iter().map(|c| (c.0, c.1)).collect::<Vec<_>>();
+            for escaped in [false, true] {
+                rig.send("ui.pointer_down", point((0.0, 0.0)));
+                for (to, expected) in [((1.0, 1.0), (1, 480)), ((2.0, 2.0), (2, 576)), ((1.0, 0.0), (0, 480)), ((1.0, 3.0), (3, 480))] {
+                    rig.send("ui.move", point(to));
+                    rig.frames(1);
+                    assert_eq!(place(&rig), [expected], "{tool}: live, while the button is down");
+                }
+                if escaped {
+                    rig.key("Escape");
+                    assert_eq!(place(&rig), [(0, 384)], "{tool}: Escape puts it back");
+                }
+                rig.send("ui.pointer_up", point((1.0, 3.0)));
+                rig.frames(2);
+                if !escaped {
+                    assert_eq!(place(&rig), [(3, 480)], "{tool}: let go where it was dropped");
+                    rig.run("edit.undo", json!({}));
+                }
+                assert_eq!(place(&rig), [(0, 384)], "{tool}: one undo step, none after Escape");
+            }
+        }
     }
 
     /// The clipboard keys inside the playlist's scope, and the selection that rides out a drag of

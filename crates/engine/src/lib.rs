@@ -328,6 +328,40 @@ fn same_project(a: &Arc<Project>, b: &Arc<Project>) -> bool {
     Arc::ptr_eq(a, b) || (**a == **b && loopcraft_project::same_effects(a, b))
 }
 
+/// Whether the edit from `a` to `b` changed what the channel rack shows, and what the mixer shows. Every field is
+/// named, so a new one has to say here who shows it.
+fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
+    let Project {
+        swing,
+        beats_per_bar,
+        beat_unit,
+        channels,
+        patterns,
+        mixer,
+        tempo,
+        master_pitch,
+        controllers,
+        surface,
+        jumps,
+        play_cut_notes,
+        // The file's own, and the playlist's.
+        version: _,
+        title: _,
+        info: _,
+        tracks: _,
+        track_groups: _,
+        clips: _,
+        automation: _,
+        markers: _,
+        arrangements: _,
+        arrangement: _,
+    } = a;
+    let both = (swing, beats_per_bar, beat_unit, tempo, master_pitch, jumps, play_cut_notes)
+        != (&b.swing, &b.beats_per_bar, &b.beat_unit, &b.tempo, &b.master_pitch, &b.jumps, &b.play_cut_notes)
+        || (channels, controllers, surface) != (&b.channels, &b.controllers, &b.surface);
+    (both || *patterns != b.patterns, both || *mixer != b.mixer || !loopcraft_project::same_effects(a, b))
+}
+
 type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>);
 
 pub struct Session {
@@ -393,6 +427,10 @@ pub struct Session {
     pub dirty: bool,
     /// Bumped on every project change; UIs cache against it.
     pub revision: u64,
+    /// The revision that last changed what the channel rack shows, and the one for the mixer: a clip dragged in the
+    /// playlist moves neither, so neither panel is laid out again for it.
+    pub rack_revision: u64,
+    pub mixer_revision: u64,
     last_drag: Option<String>,
     /// Clock readings of the current run of tempo taps.
     pub(crate) taps: Vec<f64>,
@@ -475,6 +513,8 @@ impl Session {
             path: None,
             dirty: false,
             revision: 0,
+            rack_revision: 0,
+            mixer_revision: 0,
             last_drag: None,
             taps: Vec::new(),
             autosaved: None,
@@ -870,6 +910,14 @@ impl Session {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {
+            let (rack, mixer) = shown_in_panels(&before, &self.project);
+            self.revision += 1;
+            if rack {
+                self.rack_revision = self.revision;
+            }
+            if mixer {
+                self.mixer_revision = self.revision;
+            }
             // A recorded pass is one undo step even for linked controller moves.
             if cmd.history || pass.is_some() {
                 let drag = pass.or(drag);
@@ -888,7 +936,6 @@ impl Session {
                 self.redo.clear();
                 self.dirty = true;
             }
-            self.revision += 1;
         }
         self.sync();
         result

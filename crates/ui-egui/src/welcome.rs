@@ -27,7 +27,7 @@ use egui::Ui;
 use loopcraft_engine::{LINKS, prefs, songs, templates};
 use serde_json::{Value, json};
 
-use crate::LoopcraftApp;
+use crate::{LoopcraftApp, widgets};
 
 /// The columns: the id their lines go under, their title and their share of the width.
 const COLUMNS: [(&str, &str, f32); 3] = [("start", "START", 0.26), ("recent", "RECENT", 0.36), ("learn", "LEARN", 0.38)];
@@ -151,7 +151,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| {
             // Both grids fill their parent. Give them a shared column so they leave the rack
             // reachable on a wide desk and fit the room offered on a narrow one.
-            let column = Stack::new();
+            let column = widgets::picker_inset();
             let column = if ui.available_width() > LeastWidth::WideDialog.points(&Env::of(ui).tokens) {
                 column.width(LeastWidth::WideDialog)
             } else {

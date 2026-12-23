@@ -13,17 +13,18 @@ use craft::audio::ui::step_lane::StepLane;
 use craft::behavior::Axis;
 use craft::behavior::dock::{Action, Column, DockEdge, DockPlacement, DockSide, Group, Layout as DockLayout, Node, Permissions, SplitSize, Target, Workspace};
 use craft::ui::bars::{Bar, BarKind};
-use craft::ui::contract::{Bind, BodyCx, MemoProps, MemoView, Pad, PlainData, ShowContainer as _, SizeLimits, Tracked};
+use craft::ui::contract::{Bind, BodyCx, MemoProps, MemoView, Pad, PlainData, Props as _, ShowContainer as _, SizeLimits, Tracked};
 use craft::ui::docking::{DividerKind, DockConfig, DockPanels, HeaderPlace, PanelSpec, PanelSpecs, SourceKind};
+use craft::ui::layout_components::Stack;
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::runtime::egui::areas::{FloatingWindow, floating_front_to_back};
 use craft::ui::runtime::env::Env;
-use craft::ui::style::StyleCx;
+use craft::ui::style::{StyleCx, SurfaceKind};
 use egui::{Rect, Ui, vec2};
 use loopcraft_engine::views::{Arrange, Floating, Frame, Frames, Layout};
 
-use crate::widgets::shown_apart;
-use crate::{LoopcraftApp, Panel, browser, mixer, piano, playlist, plugin, rack, workspace};
+use crate::widgets::{built_apart, shown_apart};
+use crate::{LoopcraftApp, Panel, browser, mixer, piano, playlist, plugin, rack, theme, workspace};
 
 /// The share of the split beside the browser's dock, which the dock does not read (it is laid out
 /// from its columns' widths): the value the framework's own new docks carry.
@@ -60,8 +61,10 @@ const EDITOR_CENTRE: egui::Vec2 = vec2(220.0, 150.0);
 /// reads, and what this pass learned of the floating windows.
 #[derive(Default)]
 pub(crate) struct Desk {
-    /// A newly opened project can have the same edit revision as its predecessor.
+    /// The project last shown and its edit revision. A project replaced without a new revision moves `generation`;
+    /// an edit does not, so a panel can tell from its own revision whether the edit concerns it.
     project: Weak<loopcraft_project::Project>,
+    revision: u64,
     generation: u64,
     #[cfg(test)]
     mixer_runs: usize,
@@ -229,8 +232,10 @@ impl Desk {
         // model moves out for the call and back after it, so its revision stays (a clone is a new revision).
         let project = Arc::downgrade(&app.session.project);
         if !app.desk.project.ptr_eq(&project) {
-            app.desk.generation = app.desk.generation.wrapping_add(1);
-            app.desk.project = project;
+            if app.desk.revision == app.session.revision {
+                app.desk.generation = app.desk.generation.wrapping_add(1);
+            }
+            (app.desk.project, app.desk.revision) = (project, app.session.revision);
         }
         let mut shown = Arc::clone(&app.desk.workspace);
         let specs = std::mem::take(&mut app.desk.specs);
@@ -246,12 +251,13 @@ impl Desk {
             // title band with its title centred, as production's were.
             let config =
                 DockConfig::default().panel_menu_always(true).group_order_items(windows).title_bar_docks(false).title_double_docks(true).titled_headers(true);
-            let mut area = DockArea::new("Workspace", Bind::bound(&mut shown), &specs, &mut bodies, config);
-            if let Some(panel) = raise {
-                area = area.raise(panel);
-            }
-            area.show(ui)
+            // The dock's own surfaces are the title bars; the bodies come back to the theme's own (`Bodies::body`).
+            built_apart(|| Stack::new().fill().theme(theme::Part::TitleBar.scope())).show(ui, |ui, _| {
+                let area = DockArea::new("Workspace", Bind::bound(&mut shown), &specs, &mut bodies, config.clone());
+                if let Some(panel) = raise { area.raise(panel) } else { area }.show(ui)
+            })
         };
+        let Some(output) = output.inner else { return };
         app.desk.frames.clear();
         for source in &output.sources {
             if source.viewport == ui.ctx().viewport_id()
@@ -891,6 +897,8 @@ fn title(app: &LoopcraftApp, panel: Panel) -> Option<String> {
     let project = &app.session.project;
     match panel {
         Panel::Plugin(target) => plugin::title(app, target),
+        // An editor behind another's tab leaves the room to the one in front.
+        Panel::Playlist | Panel::PianoRoll if app.desk.behind_tab(panel) => Some(panel.title().to_string()),
         Panel::Playlist => {
             let arrangement = project.arrangements.get(project.arrangement).map_or("", |a| a.name.as_str());
             let pattern = project.patterns.get(app.session.pattern).map_or("", |p| p.name.as_str());
@@ -919,17 +927,16 @@ impl PanelSpecs<Panel> for Specs {
     fn spec(&self, panel: &Panel) -> PanelSpec {
         let title = self.titles.iter().find(|(titled, _)| titled == panel).map_or_else(String::new, |(_, title)| title.clone());
         let least = |normal| self.compact.iter().find(|(key, _)| key == panel).map_or(normal, |(_, width)| *width);
-        match panel {
+        let spec = match panel {
             Panel::Browser => browser::spec(least(browser::LEAST_WIDTH), self.browser_limit),
-            Panel::Playlist => PanelSpec::new(title).body_pad(Pad::Control).limits(SizeLimits::at_least(vec2(least(LEFT_RESERVE), 0.0))),
             // The roll's keys act from every control of its panel, the header's tools included (L-213).
-            Panel::PianoRoll => {
-                PanelSpec::new(title).body_pad(Pad::Control).limits(SizeLimits::at_least(vec2(least(LEFT_RESERVE), 0.0))).command_scope(Some(piano::SCOPE))
-            }
-            Panel::Rack => PanelSpec::new(title).limits(SizeLimits::at_least(vec2(least(SIDE_LEAST), 0.0))),
-            Panel::Mixer => PanelSpec::new(title).body_pad(Pad::Tight).limits(SizeLimits::at_least(vec2(least(SIDE_LEAST), 0.0))),
+            Panel::PianoRoll => PanelSpec::new(title).limits(SizeLimits::at_least(vec2(least(LEFT_RESERVE), 0.0))).command_scope(Some(piano::SCOPE)),
+            Panel::Playlist => PanelSpec::new(title).limits(SizeLimits::at_least(vec2(least(LEFT_RESERVE), 0.0))),
+            Panel::Rack | Panel::Mixer => PanelSpec::new(title).limits(SizeLimits::at_least(vec2(least(SIDE_LEAST), 0.0))),
             Panel::Plugin(_) => PanelSpec::new(title).float_fits_content(),
-        }
+        };
+        // A body pads its own surface (`Bodies::body`), so the title bar's colour ends with the title bar.
+        spec.body_pad(Pad::None)
     }
 
     fn permissions(&self, panel: &Panel) -> Permissions {
@@ -942,6 +949,52 @@ struct Bodies<'a> {
     app: &'a mut LoopcraftApp,
     /// The browser header and tree share one Back request during this dock pass.
     browser_back: Option<String>,
+}
+
+/// What every row of the rack and every strip of the mixer replays by, beside its own [`Stamps`]: the layout key holds
+/// the selection and the preferences, and a live pass (an open menu, a stroke, a reveal) runs them all.
+#[derive(Clone, Copy, MemoProps)]
+pub(super) struct PanelModel {
+    pub(super) layout: u64,
+    pub(super) generation: u64,
+    pub(super) live_pass: Option<u64>,
+}
+
+/// When each channel or insert last changed, so that dragging one knob runs one row and not the whole panel.
+#[derive(Default)]
+pub(super) struct Stamps {
+    project: Option<Arc<loopcraft_project::Project>>,
+    edits: u64,
+    items: Vec<u64>,
+}
+
+impl Stamps {
+    /// Follows `project`: of its `count` items, those that are not the `same` as in the project last followed are
+    /// stamped anew.
+    pub(super) fn follow(
+        &mut self,
+        project: &Arc<loopcraft_project::Project>,
+        count: usize,
+        same: impl Fn(&loopcraft_project::Project, &loopcraft_project::Project, usize) -> bool,
+    ) {
+        if self.project.as_ref().is_some_and(|last| Arc::ptr_eq(last, project)) {
+            return;
+        }
+        self.edits += 1;
+        self.items.resize(count, self.edits);
+        if let Some(last) = &self.project {
+            for (i, stamp) in self.items.iter_mut().enumerate() {
+                if !same(last, project, i) {
+                    *stamp = self.edits;
+                }
+            }
+        }
+        self.project = Some(Arc::clone(project));
+    }
+
+    pub(super) fn of(&self, i: usize) -> u64 {
+        self.items.get(i).copied().unwrap_or_default()
+    }
 }
 
 /// The rack and mixer share a split with editors that can change every frame.
@@ -990,12 +1043,17 @@ impl<'a> PanelInputs<'a> {
         // Menus can read changing preset and plug-in lists outside the project.
         let version = version.filter(|_| !crate::widgets::menu_or_modal_open(ui.ctx()));
         let live_pass = version.is_none().then(|| ui.ctx().cumulative_pass_nr());
-        Self { layout: state.finish(), generation: app.desk.generation, revision: session.revision, lights, version, live_pass, app }
+        let revision = if panel == Panel::Rack { session.rack_revision } else { session.mixer_revision };
+        Self { layout: state.finish(), generation: app.desk.generation, revision, lights, version, live_pass, app }
+    }
+
+    fn model(&self) -> PanelModel {
+        PanelModel { layout: self.layout, generation: self.generation, live_pass: self.live_pass }
     }
 }
 
-impl DockPanels<Panel> for Bodies<'_> {
-    fn body(&mut self, panel: &Panel, ui: &mut Ui, cx: &mut BodyCx<'_>) {
+impl Bodies<'_> {
+    fn contents(&mut self, panel: &Panel, ui: &mut Ui, cx: &mut BodyCx<'_>) {
         // With titled headers a single panel takes its title from the floating window. The dock
         // omits the whole group header in that case, so keep its tools just below the title bar.
         let panels = std::slice::from_ref(panel);
@@ -1027,15 +1085,17 @@ impl DockPanels<Panel> for Bodies<'_> {
                 let inputs = PanelInputs::new(app, ui, *panel);
                 let layout = inputs.layout;
                 let show: fn(&mut PanelInputs<'_>, &mut Ui) = if *panel == Panel::Rack {
-                    |inputs, ui| shown_apart(ui, &mut |ui| rack::show(inputs.app, ui, &inputs.lights))
+                    |inputs, ui| {
+                        let model = inputs.model();
+                        shown_apart(ui, &mut |ui| rack::show(inputs.app, ui, model, &inputs.lights))
+                    }
                 } else {
                     |inputs, ui| {
                         #[cfg(test)]
                         if !ui.is_sizing_pass() {
                             inputs.app.desk.mixer_runs += 1;
                         }
-                        let model =
-                            mixer::StripModel { layout: inputs.layout, revision: inputs.revision, generation: inputs.generation, live_pass: inputs.live_pass };
+                        let model = inputs.model();
                         shown_apart(ui, &mut |ui| mixer::show(inputs.app, ui, model))
                     }
                 };
@@ -1059,6 +1119,25 @@ impl DockPanels<Panel> for Bodies<'_> {
             }
         }
     }
+}
+
+impl DockPanels<Panel> for Bodies<'_> {
+    fn body(&mut self, panel: &Panel, ui: &mut Ui, cx: &mut BodyCx<'_>) {
+        let (part, surface, pad) = match panel {
+            Panel::Browser => (Some(theme::Part::Tree), SurfaceKind::Background, Pad::None),
+            Panel::Playlist | Panel::PianoRoll => (None, SurfaceKind::Canvas, Pad::Control),
+            Panel::Mixer => (Some(theme::Part::Mixer), SurfaceKind::Canvas, Pad::Tight),
+            Panel::Rack => (None, SurfaceKind::Chrome, Pad::Regular),
+            Panel::Plugin(_) => (None, SurfaceKind::Panel, Pad::Regular),
+        };
+        // Two open editors are measured apart.
+        let body = built_apart(|| {
+            let body = Stack::new().id_salt(("body", *panel)).theme(part.map_or_else(theme::own, theme::Part::scope)).surface(surface).pad(pad);
+            // An editor's window is as large as its controls.
+            if matches!(panel, Panel::Plugin(_)) { body } else { body.fill() }
+        });
+        let _ = body.show(ui, |ui, _| self.contents(panel, ui, cx));
+    }
 
     /// A panel whose spec names a command scope has its header shown as an instance of the scope:
     /// what is fired at it reaches `cx`, which the panel's tools take from.
@@ -1075,7 +1154,8 @@ impl DockPanels<Panel> for Bodies<'_> {
 
     fn header_place(&self, panels: &[Panel], active: usize) -> HeaderPlace {
         match panels.get(active) {
-            Some(Panel::Browser) => HeaderPlace::Start,
+            // The tools keep their room at the browser's least width; the title gives way.
+            Some(Panel::Browser) => HeaderPlace::start_capped(TOOLS_SHARE),
             // The editor tools sit before both tabs on the same row. Keep a majority of the
             // line for the tools even when a project gives a channel or arrangement a long name.
             Some(Panel::PianoRoll | Panel::Playlist) => HeaderPlace::start_capped(0.6),
@@ -1169,6 +1249,39 @@ fn a_floating_editor_allows_the_settled_mixer_to_replay_and_still_follow_edits()
     assert_ne!(rig.value(key).unwrap(), level);
 }
 
+/// What must not creep back: an edit that runs rows and strips it does not show makes every drag drop frames.
+#[test]
+fn an_edit_runs_only_the_row_or_strip_it_changes() {
+    use craft::ui::testing::{MemoRun, last_frame_memo_runs};
+    let mut session = loopcraft_engine::Session::default();
+    session.execute("file.openDemo", &serde_json::json!({})).unwrap();
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    rig.frames(8);
+    let mut ran = |command: &str, params: serde_json::Value| {
+        rig.h.state_mut().exec(command, params);
+        rig.frames(1);
+        let runs = last_frame_memo_runs(&rig.h.ctx);
+        // A view that ran in both passes of a frame counts once.
+        let of = |view: &str| {
+            let ran = runs.iter().filter(|(name, _, run)| name.contains(view) && *run == MemoRun::Ran);
+            ran.map(|(_, id, _)| *id).collect::<std::collections::HashSet<_>>().len()
+        };
+        [of("RowInputs"), of("StripInputs"), of("TreeInputs"), of("PickerInputs")]
+    };
+    // The first edit of a drag adds its row to the browser's history; the ones measured continue it.
+    ran("channel.set", serde_json::json!({"channel": 0, "pan": 0.3, "drag": "pan"}));
+    assert_eq!(ran("channel.set", serde_json::json!({"channel": 0, "pan": 0.4, "drag": "pan"})), [1, 0, 0, 0]);
+    assert_eq!(ran("channel.set", serde_json::json!({"channel": 0, "pan": 0.5, "drag": "pan"})), [1, 0, 0, 0]);
+    ran("mixer.set", serde_json::json!({"insert": 1, "volume": 0.3, "drag": "volume"}));
+    assert_eq!(ran("mixer.set", serde_json::json!({"insert": 1, "volume": 0.4, "drag": "volume"})), [0, 1, 0, 0]);
+    assert_eq!(ran("mixer.set", serde_json::json!({"insert": 1, "volume": 0.5, "drag": "volume"})), [0, 1, 0, 0]);
+    ran("playlist.moveClips", serde_json::json!({"clips": [0], "dtrack": 1, "drag": "clip"}));
+    assert_eq!(ran("playlist.moveClips", serde_json::json!({"clips": [0], "dtrack": 1, "drag": "clip"})), [0; 4]);
+    // The rows' notes are drawn over the pattern's length, past the buttons a row has too.
+    ran("pattern.length", serde_json::json!({"pattern": 0, "bars": 8}));
+    assert!(ran("pattern.length", serde_json::json!({"pattern": 0, "bars": 16}))[0] > 1);
+}
+
 #[test]
 fn stereo_readings_fall_while_the_mixer_replays_and_follow_the_resized_fader() {
     use crate::rig::Rig;
@@ -1232,7 +1345,7 @@ fn tiled_editor_tools_precede_the_titles_and_keep_both_tabs_clickable() {
     };
     check(&rig, &["playlist.tool.draw", "playlist.snap", "panel.playlist.tab", "panel.playlist.menu"]);
     rig.run("view.pianoRoll", json!({"open": true}));
-    check(&rig, &["piano.tool.draw", "piano.scale.snap", "panel.pianoRoll.tab", "panel.playlist.tab", "panel.pianoRoll.menu"]);
+    check(&rig, &["piano.tool.draw", "piano.snap", "panel.pianoRoll.tab", "panel.playlist.tab", "panel.pianoRoll.menu"]);
     rig.click_at(rig.rect("panel.playlist.tab").center(), json!({}));
     assert!(rig.has("playlist.grid"));
     rig.click_at(rig.rect("panel.pianoRoll.tab").center(), json!({}));

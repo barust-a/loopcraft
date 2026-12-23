@@ -1,10 +1,12 @@
 {
   "all": {
     "size.bar.column": 8,
+    "size.bar.dialog_title": 24,
     "size.dialog.table": 684,
     "size.dock.column": 245,
     "size.icon.sm": 14,
-    "size.length.strip_narrow": 40,
+    "size.length.strip_narrow": 39,
+    "size.panel_header": 23,
     "size.popup_min": 96,
     "size.row.tree": 23,
     "typography.body.line_height": 18,

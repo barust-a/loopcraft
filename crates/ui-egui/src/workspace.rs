@@ -28,6 +28,8 @@ const CELL: f32 = 32.0;
 const SWATCH_CELL: f32 = 8.0;
 /// Where the remote control opens, from the workspace's top left corner.
 const REMOTE_AT: egui::Vec2 = vec2(60.0, 60.0);
+/// The remote control's first size, in controls.
+const REMOTE_SIZE: egui::Vec2 = vec2(20.5, 10.0);
 /// Where the performance pads open, from the workspace's top left corner.
 const PERFORM_AT: egui::Vec2 = vec2(90.0, 70.0);
 
@@ -136,7 +138,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let mut open = true;
         let window = widgets::tool_window("remote", "Remote control", &mut open).first_place(room.min + REMOTE_AT, Align2::LEFT_TOP);
         let window = if app.session.controllers.detected().is_some() { window.initial_focus(craft::ui::runtime::focus::Initial::Keep) } else { window };
-        let shown = window.show(ui, |ui, _| controllers::body_remote(app, ui));
+        let shown = widgets::opening(window, ui, REMOTE_SIZE).show(ui, |ui, _| widgets::inset().fill().show(ui, |ui, _| controllers::body_remote(app, ui)));
         open &= !app.escaped(ui.ctx(), shown.output.response.id);
         if !open {
             app.exec("view.remoteControl", json!({"open":false}));

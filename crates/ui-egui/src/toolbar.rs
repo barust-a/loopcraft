@@ -127,15 +127,15 @@ mod tests {
         rig.frames(1);
         let load = rig.rect("monitor.load");
         let memory = rig.rect("monitor.memory");
-        assert!(load.is_positive() && memory.is_positive() && load.right() <= memory.left());
+        assert!(memory.is_positive() && load.contains_rect(memory), "the whole well is the toggle: {load:?} {memory:?}");
         let undo = rig.rect("edit.undo");
         assert!(rig.has("monitor.graph"), "history missing between memory and Undo: {load:?} {memory:?} {undo:?}");
         let graph = rig.rect("monitor.graph");
-        assert!(memory.right() <= graph.left() && graph.right() <= undo.left());
+        assert!(load.contains_rect(graph) && graph.bottom() <= memory.top() && load.right() <= undo.left(), "{load:?} {graph:?} {memory:?} {undo:?}");
         // A clipped well still exposed its controls to assistive technology. Verify the actual text too.
         for area in [load, memory] {
             assert!(
-                rig.h.output().shapes.iter().any(|shape| visible_text(&shape.shape, area.intersect(shape.clip_rect))),
+                rig.painted().iter().any(|shape| visible_text(&shape.shape, area.intersect(shape.clip_rect))),
                 "the monitor shows text in {area:?}, with load {load:?}, memory {memory:?}, graph {graph:?}, undo {undo:?}"
             );
         }
@@ -153,7 +153,7 @@ mod tests {
             rig.frames(1);
             let memory = rig.rect("monitor.memory");
             let load = rig.rect("monitor.load");
-            assert!(memory.height() <= load.height() && memory.left() >= load.right(), "memory and unit should share one line: {memory:?}, {load:?}");
+            assert!(memory.height() <= 0.5 * load.height() && load.contains_rect(memory), "memory and unit should share one line: {memory:?}, {load:?}");
             for id in ["monitor.graph", "monitor.memory", "monitor.load.bar"] {
                 let at = rig.rect(id).center();
                 rig.send("ui.move", json!({"x":at.x,"y":at.y}));
@@ -210,7 +210,7 @@ mod tests {
         // Check well inside the filled portion, away from the short segment over full scale.
         let ink = |key: &str| {
             let at = rig.rect(key).center();
-            rig.h.output().shapes.iter().rev().filter(|shape| shape.clip_rect.contains(at)).find_map(|shape| fill(&shape.shape, at)).unwrap()
+            rig.painted().iter().rev().filter(|shape| shape.clip_rect.contains(at)).find_map(|shape| fill(&shape.shape, at)).unwrap()
         };
         let left = ink("monitor.peak.left");
         let right = ink("monitor.peak.right");

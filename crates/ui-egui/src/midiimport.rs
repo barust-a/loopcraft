@@ -719,9 +719,7 @@ mod tests {
             rig.set_size(egui::vec2(width, 900.0));
             rig.frames(3);
             let (well, visible) = rig
-                .h
-                .output()
-                .shapes
+                .painted()
                 .iter()
                 .find_map(|shape| {
                     let egui::Shape::Text(text) = &shape.shape else { return None };
@@ -743,7 +741,7 @@ mod tests {
                 rig.h.hover_at(well.center());
                 rig.frames(20);
                 assert!(
-                    rig.h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                    rig.painted().iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
                     if text.pos.y >= well.bottom() && text.galley.text() == rig.app().status)),
                     "full warning in tooltip"
                 );

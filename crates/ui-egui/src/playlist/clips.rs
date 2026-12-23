@@ -368,11 +368,14 @@ pub(super) fn events(
     rows: &[super::TimelineRow],
     ctx: &egui::Context,
 ) {
-    // Let the originating lane retain the gesture until release. Dropping
-    // on another row then moves the same clips under the horizontal edit's
-    // undo key. Group headers and space off the stack take no drops.
-    let destination = event.pointer.and_then(|at| rows.iter().find(|row| row.visible.y_range().contains(at.y))).map(|row| row.track);
-    clip_edits(app, ctx, &event.clip, stretch_min, destination);
+    // A clip that leaves its row takes the row's hold on the press with it, so the playlist
+    // carries a move itself from its first motion. A drag that began and ended in one pass is
+    // over by now: its row's report is applied where it was dropped.
+    take_move(app, project, &event.clip, track, rows, ctx);
+    if !event.clip.iter().any(|edit| edit.id().is_some() && edit.id() == app.playlist.taken) {
+        let destination = event.pointer.and_then(|at| rows.iter().find(|row| row.visible.y_range().contains(at.y))).map(|row| row.track);
+        clip_edits(app, ctx, &event.clip, stretch_min, destination);
+    }
     lay(app, event, track, ctx);
     let on_track = |id: ClipId| Some(id.0 as usize).filter(|i| project.clips.get(*i).is_some_and(|clip| clip.track == track));
     // Mute owns pointer presses as a cross-track sweep. Its remaining single-clip
@@ -514,6 +517,35 @@ fn lay(app: &mut LoopcraftApp, event: &TrackEvent, track: usize, ctx: &egui::Con
             }
         }
         app.playlist.painting = Some(painting);
+    }
+}
+
+/// Takes over the move of clips that track `track`'s row began ([`super::pointers::carry`]).
+fn take_move(app: &mut LoopcraftApp, project: &Project, edits: &EditEvents<ClipEdit>, track: usize, rows: &[super::TimelineRow], ctx: &egui::Context) {
+    // A Shift press on the body copies: the clip stays where it is.
+    if app.playlist.held_drag.is_some() {
+        return;
+    }
+    let taken = app.playlist.taken;
+    let begun = edits.iter().find_map(|edit| match edit {
+        EditEvent::Update { id, value: ClipEdit::Move { clips, .. }, .. } if Some(*id) != taken => Some((*id, clips)),
+        _ => None,
+    });
+    let Some((id, ids)) = begun else { return };
+    // The row's own report of this drag was applied already.
+    if app.playlist.dragged.as_ref().is_some_and(|dragged| dragged.key == gesture::drag_key("clip", id)) {
+        return;
+    }
+    let clips: Vec<usize> = ids.iter().map(|id| id.0 as usize).filter(|i| project.clips.get(*i).is_some()).collect();
+    let (Some(origin), Some(row)) = (ctx.input(|input| input.pointer.press_origin()), rows.iter().find(|row| row.track.0 as usize == track)) else { return };
+    let at = grid::app_tick(app.playlist.view.time_at(origin.x, row.lane_left));
+    let under = |i: &&usize| project.clips.get(**i).is_some_and(|c| c.track == track && (c.start as f32..=c.end() as f32).contains(&at));
+    let Some((clip, c)) = clips.iter().rev().find(under).and_then(|i| Some((*i, project.clips.get(*i)?))) else { return };
+    let from = (c.start, c.track);
+    let carried = super::Carried { clip, from, grab: at - c.start as f32, asked: std::cell::Cell::new(from), clips };
+    app.playlist.carried = gesture::Placement::carry(ctx, app.session.revision, id, "clip", origin, carried);
+    if app.playlist.carried.is_some() {
+        app.playlist.taken = Some(id);
     }
 }
 
