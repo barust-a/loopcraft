@@ -308,8 +308,8 @@ pub(crate) fn inset() -> Stack<'static> {
 }
 
 /// The inset a picker's lists stand in, the chosen row in the accent.
-pub(crate) fn picker_inset() -> Stack<'static> {
-    built_apart(|| Stack::new().theme(crate::theme::Part::Picker.scope()).surface(SurfaceKind::Canvas).pad(Pad::Control))
+pub(crate) fn picker_inset(ui: &Ui) -> Stack<'static> {
+    built_apart(|| Stack::new().theme(crate::theme::Part::Picker.scope(ui)).surface(SurfaceKind::Canvas).pad(Pad::Control))
 }
 
 /// A tool window as all of them are: modeless (the workspace behind it stays live), titled `title`,

@@ -586,7 +586,7 @@ const TURN_UNITS: f64 = 1000.0;
 /// for a parameter with choices a button showing the chosen one that steps through them. `whole`
 /// values show and step as whole numbers.
 fn cell(ui: &mut Ui, id: &str, d: &ParamDesc, value: f32, whole: bool, width: f32) -> Turned {
-    widgets::built_apart(|| Row::new().theme(crate::theme::Part::Cell.scope()).least_points(width).align(RowAlign::Center))
+    widgets::built_apart(|| Row::new().theme(crate::theme::Part::Cell.scope(ui)).least_points(width).align(RowAlign::Center))
         .show(ui, |ui, _| parameter(ui, id, d, value, whole))
         .inner
         .unwrap_or_else(|| Turned { response: None, steps: Vec::new() })

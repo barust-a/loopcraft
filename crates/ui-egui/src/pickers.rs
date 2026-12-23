@@ -401,14 +401,14 @@ fn overlay(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .backdrop(Backdrop::Scrim)
                 .automation_key("picker.panel")
                 .show(ui, |ui, _| match picker {
-                    Picker::Plugin => widgets::picker_inset().fill().show(ui, |ui, _| plugin_picker::show(app, ui)).inner.flatten(),
+                    Picker::Plugin => widgets::picker_inset(ui).fill().show(ui, |ui, _| plugin_picker::show(app, ui)).inner.flatten(),
                     Picker::Project => {
                         let _ = TextField::new("Search", Bind::bound(&mut app.session.view.tools.search))
                             .placeholder("Search…")
                             .limit(Some(views::MAX_SEARCH))
                             .show(ui);
                         let query = app.session.view.tools.search.trim().to_lowercase();
-                        widgets::picker_inset().fill().show(ui, |ui, _| project_picker::body(app, ui, &query)).inner.flatten()
+                        widgets::picker_inset(ui).fill().show(ui, |ui, _| project_picker::body(app, ui, &query)).inner.flatten()
                     }
                 })
         },

@@ -8,7 +8,7 @@
 //! adds a marker. An audio clip stretches with STR or Shift on either edge and slides what it plays under it
 //! with Ctrl+Alt in its body.
 
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::sync::Arc;
 
 use craft::behavior::geometry::SnapSuspend;
@@ -326,6 +326,27 @@ struct Carried {
     grab: f32,
     /// The last place asked for, so a track that refuses the clips is asked once.
     asked: Cell<(u32, usize)>,
+    /// The project as the drag last left it, to find the clips again after an edit from elsewhere.
+    left: RefCell<Arc<Project>>,
+}
+
+impl Carried {
+    /// The same clips in `now`, by their place in it. `None` when that edit changed or removed one of them, or changed
+    /// how many tracks there are: where the drag began is then no place to go back to.
+    fn found(mut self, now: &Arc<Project>) -> Option<Self> {
+        let then = self.left.replace(Arc::clone(now));
+        let find = |i: usize| {
+            let clip = then.clips.get(i)?;
+            if now.clips.get(i) == Some(clip) {
+                return Some(i);
+            }
+            let mut alike = now.clips.iter().enumerate().filter(|(_, other)| *other == clip);
+            alike.next().filter(|_| alike.next().is_none()).map(|(i, _)| i)
+        };
+        self.clip = find(self.clip)?;
+        self.clips = self.clips.into_iter().map(find).collect::<Option<_>>()?;
+        (then.tracks.len() == now.tracks.len()).then_some(self)
+    }
 }
 
 /// What the playlist keeps between passes.
@@ -2268,6 +2289,48 @@ mod tests {
                     rig.run("edit.undo", json!({}));
                 }
                 assert_eq!(place(&rig), [(0, 384)], "{tool}: one undo step, none after Escape");
+            }
+        }
+    }
+
+    /// Escape brings a clip back to a locked track that held nothing like it since, and still finds the clip after
+    /// something else edited the project during the drag, whose edit stays.
+    #[test]
+    fn escape_puts_a_dragged_clip_back_on_a_locked_track_and_after_an_edit_from_elsewhere() {
+        type Edit = Option<(&'static str, Value)>;
+        let edits: [Edit; 3] = [None, Some(("mixer.set", json!({"insert": 1, "volume": 0.5}))), Some(("playlist.removeClip", json!({"clip": 0})))];
+        for edit in edits {
+            let mut session = Session::default();
+            session.view.browser = false;
+            session.execute("playlist.addClip", &json!({"start": 3072, "track": 4})).unwrap();
+            session.execute("playlist.addClip", &json!({"start": 384, "track": 0})).unwrap();
+            // Only the drag itself knows the way back to a locked track.
+            session.execute("playlist.track", &json!({"track": 0, "locked": edit.is_none()})).unwrap();
+            let mut rig = Rig::with(session, 1.0 / 60.0);
+            let from = on_screen(&rig, &clip_key(1)).center();
+            let row = on_screen(&rig, "playlist.track1").center().y - on_screen(&rig, "playlist.track0").center().y;
+            let beat = rig.app().playlist.px_per_tick() * 96.0;
+            let point = |beats: f32, tracks: f32| json!({"x": from.x + beat * beats, "y": from.y + row * tracks});
+            let place = |rig: &Rig| clips(rig).last().map(|c| (c.0, c.1));
+            rig.send("ui.pointer_down", point(0.0, 0.0));
+            rig.send("ui.move", point(1.0, 1.0));
+            rig.frames(1);
+            assert_eq!(place(&rig), Some((1, 480)));
+            if let Some((command, params)) = &edit {
+                rig.run(command, params.clone());
+                rig.send("ui.move", point(2.0, 2.0));
+                rig.frames(1);
+                assert_eq!(place(&rig), Some((2, 576)), "{edit:?}: the drag goes on");
+            }
+            rig.key("Escape");
+            rig.send("ui.pointer_up", point(2.0, 2.0));
+            rig.frames(2);
+            assert_eq!(place(&rig), Some((0, 384)), "{edit:?}: {}", rig.app().status);
+            let (count, volume) = (clips(&rig).len(), rig.app().session.project.mixer[1].volume);
+            match edit {
+                Some(("mixer.set", _)) => assert_eq!((count, volume), (2, 0.5)),
+                Some(_) => assert_eq!(count, 1),
+                None => assert_eq!(count, 2),
             }
         }
     }

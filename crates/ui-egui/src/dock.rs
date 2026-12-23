@@ -252,7 +252,7 @@ impl Desk {
             let config =
                 DockConfig::default().panel_menu_always(true).group_order_items(windows).title_bar_docks(false).title_double_docks(true).titled_headers(true);
             // The dock's own surfaces are the title bars; the bodies come back to the theme's own (`Bodies::body`).
-            built_apart(|| Stack::new().fill().theme(theme::Part::TitleBar.scope())).show(ui, |ui, _| {
+            built_apart(|| Stack::new().fill().theme(theme::Part::TitleBar.scope(ui))).show(ui, |ui, _| {
                 let area = DockArea::new("Workspace", Bind::bound(&mut shown), &specs, &mut bodies, config.clone());
                 if let Some(panel) = raise { area.raise(panel) } else { area }.show(ui)
             })
@@ -970,11 +970,12 @@ pub(super) struct Stamps {
 
 impl Stamps {
     /// Follows `project`: of its `count` items, those that are not the `same` as in the project last followed are
-    /// stamped anew.
+    /// stamped anew, and all of them when `soloed` changes: whether any item is on solo decides which others sound.
     pub(super) fn follow(
         &mut self,
         project: &Arc<loopcraft_project::Project>,
         count: usize,
+        soloed: impl Fn(&loopcraft_project::Project) -> bool,
         same: impl Fn(&loopcraft_project::Project, &loopcraft_project::Project, usize) -> bool,
     ) {
         if self.project.as_ref().is_some_and(|last| Arc::ptr_eq(last, project)) {
@@ -983,8 +984,9 @@ impl Stamps {
         self.edits += 1;
         self.items.resize(count, self.edits);
         if let Some(last) = &self.project {
+            let all = soloed(last) != soloed(project);
             for (i, stamp) in self.items.iter_mut().enumerate() {
-                if !same(last, project, i) {
+                if all || !same(last, project, i) {
                     *stamp = self.edits;
                 }
             }
@@ -1132,7 +1134,7 @@ impl DockPanels<Panel> for Bodies<'_> {
         };
         // Two open editors are measured apart.
         let body = built_apart(|| {
-            let body = Stack::new().id_salt(("body", *panel)).theme(part.map_or_else(theme::own, theme::Part::scope)).surface(surface).pad(pad);
+            let body = Stack::new().id_salt(("body", *panel)).theme(part.map_or_else(|| theme::own(ui), |part| part.scope(ui))).surface(surface).pad(pad);
             // An editor's window is as large as its controls.
             if matches!(panel, Panel::Plugin(_)) { body } else { body.fill() }
         });

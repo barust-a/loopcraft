@@ -45,6 +45,15 @@ impl<T> Placement<T> {
         (self.revision == revision).then(|| (&self.target, drag_key(self.what, self.gesture)))
     }
 
+    /// The gesture for the project at `revision`: when something else edited it meanwhile, on what `find` makes of the
+    /// target in it, or not at all.
+    pub(crate) fn renewed(self, revision: u64, find: impl FnOnce(T) -> Option<T>) -> Option<Self> {
+        if self.revision == revision {
+            return Some(self);
+        }
+        Some(Self { target: find(self.target)?, revision, ..self })
+    }
+
     /// Drop stale indices on any intervening project edit or new press.
     /// The host returns the revision after applying its own movement.
     pub(crate) fn follow(

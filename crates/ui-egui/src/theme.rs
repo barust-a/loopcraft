@@ -12,7 +12,7 @@ use craft::audio::ui::meter::MeterLook;
 use craft::theme::{AppSizes, ColorToken, ContrastChoice, Mode, ModeChoice, MotionChoice, Pins, Rgba, ThemeDef, ThemeId};
 use craft::timeline::ui::{TimelineLook, TransportLook};
 use craft::ui::buttons::{ActiveLook, PushButtonLook, TextToggleLook};
-use craft::ui::contract::{CaptionInk, ThemeScope};
+use craft::ui::contract::{CaptionInk, MemoKey, MemoProps, ThemeScope};
 use craft::ui::controls::disclosure::{DropdownArrow, SubmenuArrow};
 use craft::ui::dialog::{DialogHeaderLook, DialogTitleAlign};
 use craft::ui::fonts::{EmbeddedFace, Emoji, FontRef, LanguageScripts, SEMIBOLD, UiFonts, emoji_icon_font, noto_emoji, set_weight};
@@ -20,7 +20,7 @@ use craft::ui::list::{ChosenOption, CommandHighlight};
 use craft::ui::menu::{MenuGutters, MenuIcons, MenuMnemonics, MenuShortcutType};
 use craft::ui::pickers::PickListWidth;
 use craft::ui::runtime::drag::DragBadgeLook;
-use craft::ui::runtime::env::{RootEnv, Scale};
+use craft::ui::runtime::env::{Env, EnvValue, RootEnv, Scale};
 use craft::ui::style::ModalBackdrop;
 use craft::ui::text::NumberEnter;
 use craft::ui::value_drag::{DialDragAxes, DialDragModifiers, DialDragThreshold, DialLook, DialTravel, SliderCapLook};
@@ -88,6 +88,26 @@ pub fn fonts<'a>(scripts: &'a dyn LanguageScripts) -> UiFonts<'a> {
     fonts.emoji(emoji).craft_faces(CRAFT_FONTS)
 }
 
+/// The theme the root env was made for, which the scopes below take their colours from.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown(Theme);
+
+impl MemoProps for Shown {
+    fn key(&self, key: &mut MemoKey) {
+        (self.0 as u8).key(key);
+    }
+}
+
+impl EnvValue for Shown {
+    fn root() -> Self {
+        Shown(Theme::default())
+    }
+}
+
+fn shown(ui: &egui::Ui) -> Shown {
+    Env::of(ui).get()
+}
+
 /// The motion the preferences ask for: reduced, full, or (left unset) the system's.
 pub fn motion(prefs: &Prefs) -> MotionChoice {
     match prefs.reduce_motion {
@@ -120,6 +140,7 @@ pub fn root_env(prefs: &Prefs, base: RootEnv) -> RootEnv {
     if let Some(theme) = theme {
         env = env.library_theme(Arc::clone(theme));
     }
+    env.values.set(Shown(prefs.theme));
     // Enter in a number field first ends the typing; the next one answers the dialog around it.
     env.values.set(NumberEnter::EndsEdit);
     // Escape in a field gives the keyboard back to the window (the typing keyboard, the shortcuts), as it always did.
@@ -240,9 +261,9 @@ impl Part {
     }
 
     /// The scope a container of this part takes (`Row::theme`).
-    pub(crate) fn scope(self) -> ThemeScope {
+    pub(crate) fn scope(self, ui: &egui::Ui) -> ThemeScope {
         static PARTS: Mutex<BTreeMap<(Part, u8), Arc<ThemeDef>>> = Mutex::new(BTreeMap::new());
-        let theme = loopcraft_engine::prefs::theme();
+        let Shown(theme) = shown(ui);
         let Some(def) = library(theme).0 else { return ThemeScope::new() };
         let mut parts = PARTS.lock().unwrap_or_else(PoisonError::into_inner);
         let part = parts.entry((self, theme as u8)).or_insert_with(|| {
@@ -257,8 +278,8 @@ impl Part {
 }
 
 /// The scope of the theme's own colours, for what stands inside a [`Part`].
-pub(crate) fn own() -> ThemeScope {
-    library(loopcraft_engine::prefs::theme()).0.map_or_else(ThemeScope::new, |def| ThemeScope::new().theme(Arc::clone(def)))
+pub(crate) fn own(ui: &egui::Ui) -> ThemeScope {
+    library(shown(ui).0).0.map_or_else(ThemeScope::new, |def| ThemeScope::new().theme(Arc::clone(def)))
 }
 
 /// The parsed def and dark flag of a theme, for the theme chips.
@@ -292,6 +313,19 @@ fn parsed(bytes: &[u8]) -> Option<Arc<ThemeDef>> {
 mod tests {
     use super::*;
     use craft::ui::fonts::{I18nScripts, SystemFonts};
+
+    /// A host can give its session a theme the saved preferences do not have: the scoped parts follow the session too.
+    #[test]
+    fn scoped_parts_follow_the_theme_of_the_session() {
+        let mut session = loopcraft_engine::Session::default();
+        session.view.theme = Theme::Light;
+        let rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        assert_eq!(loopcraft_engine::prefs::theme(), Theme::Charcoal);
+        // The hint's well, a part in colours of its own, past the end of its text.
+        let at = rig.rect("hint").right_center() - egui::vec2(2.0, 0.0);
+        let well = rig.fill_at(at).unwrap();
+        assert!(well.r() > 128 && well.g() > 128 && well.b() > 128, "{well:?} in the light theme");
+    }
 
     #[test]
     fn every_symbol_the_interface_letters_with_has_a_glyph() {

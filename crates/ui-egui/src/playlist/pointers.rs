@@ -15,6 +15,8 @@ pub(super) enum Drag {
 /// that loses the pointer, puts them back. The whole drag is one undo step.
 pub(super) fn carry(app: &mut LoopcraftApp, ctx: &egui::Context, rows: &[TimelineRow]) {
     let Some(carried) = app.playlist.carried.take() else { return };
+    // A script or an agent can edit the project while the button is down.
+    let Some(carried) = carried.renewed(app.session.revision, |held| held.found(&app.session.project)) else { return };
     let Some(lane_left) = rows.first().map(|row| row.lane_left) else { return };
     let place = |app: &mut LoopcraftApp, held: &super::Carried, key: &str, (start, track): (u32, usize)| {
         let Some(now) = app.session.project.clips.get(held.clip).map(|c| (c.start, c.track)) else { return };
@@ -41,6 +43,7 @@ pub(super) fn carry(app: &mut LoopcraftApp, ctx: &egui::Context, rows: &[Timelin
         let here = app.session.project.clips.get(held.clip).map_or(held.from.1, |c| c.track);
         let track = rows.iter().find(|row| row.visible.y_range().contains(pos.y)).map_or(here, |row| row.track.0 as usize);
         place(app, held, key, (start, track));
+        held.left.replace(Arc::clone(&app.session.project));
         app.session.revision
     });
 }

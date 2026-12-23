@@ -117,9 +117,12 @@ pub(crate) fn gain_to_fader(gain: f32) -> f32 {
     (gain.max(0.0).sqrt() * 0.8).clamp(0.0, 1.0)
 }
 
+/// The gain under which a reading counts as silence.
+const SILENT: f32 = 1e-4;
+
 /// A linear gain in decibels, as the readouts show it.
 fn db(gain: f32) -> String {
-    if gain < 1e-4 { "-inf".to_string() } else { format!("{:+.1}", 20.0 * gain.log10()) }
+    if gain < SILENT { "-inf".to_string() } else { format!("{:+.1}", 20.0 * gain.log10()) }
 }
 
 /// A pan position (-1 to 1) as a screen reader says it: `30% left`.
@@ -285,10 +288,10 @@ fn live_meter(app: &LoopcraftApp, i: usize) -> bool {
     sounded || app.meters.get(i).into_iter().flatten().any(|&level| level > METER_FLOOR)
 }
 
-/// The held peak as its readout shows it, in tenths of a decibel, and whether it is over full scale: a peak that rises
-/// by less changes nothing on the strip.
-fn peak_shown(held: f32) -> (i32, bool) {
-    ((level_db(held.max(1e-4)) * 10.0).round() as i32, held > 1.0)
+/// The held peak as its readout shows it, in tenths of a decibel (`None`: silent, as [`db`] has it), and whether it is
+/// over full scale: a peak that rises by less changes nothing on the strip.
+fn peak_shown(held: f32) -> (Option<i32>, bool) {
+    ((held >= SILENT).then(|| (level_db(held) * 10.0).round() as i32), held > 1.0)
 }
 
 /// Reuse a settled desk only while its active bridges, peak holds and controls match.
@@ -316,9 +319,12 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, model: PanelModel) {
     let project = app.session.project.clone();
     // Another track's solo can silence this one, and the selected one can feed it: its strip shows both.
     let selected = app.session.insert;
-    app.mixer.stamps.follow(&project, project.mixer.len(), |a, b, i| {
-        a.mixer.get(i) == b.mixer.get(i) && a.insert_audible(i) == b.insert_audible(i) && fed(a, selected, i) == fed(b, selected, i)
-    });
+    app.mixer.stamps.follow(
+        &project,
+        project.mixer.len(),
+        |p| p.mixer.iter().skip(1).any(|insert| insert.solo),
+        |a, b, i| a.mixer.get(i) == b.mixer.get(i) && fed(a, selected, i) == fed(b, selected, i),
+    );
     let layout = app.session.view.mixer_layout;
     // The ask stays through a sizing run, which registers no reveal: the real run asks the strip row.
     let sizing = ui.is_sizing_pass();
@@ -575,7 +581,7 @@ struct StripInputs<'a> {
     i: usize,
     short: bool,
     live: bool,
-    peak: (i32, bool),
+    peak: (Option<i32>, bool),
     #[memo_props(
         covered_by = "model",
         reason = "stamp tracks edits, model selections and layout. The strip keys its held peak and whether it leaves a meter room"
@@ -599,7 +605,7 @@ pub(super) fn show_live_meters(app: &LoopcraftApp, ui: &mut Ui) {
 }
 
 fn meter_bridge(ui: &mut Ui, i: usize, [left, right]: [f32; 2], held: f32) {
-    let peak = (held >= 1e-4).then(|| level_db(held));
+    let peak = (held >= SILENT).then(|| level_db(held));
     let levels = [ChannelLevel { level: level_db(left), peak }, ChannelLevel { level: level_db(right), peak }];
     with_env(
         ui,
@@ -1397,6 +1403,15 @@ mod tests {
         let mut session = Session::default();
         session.view.browser = false;
         Rig::with(session, 1.0 / 60.0)
+    }
+
+    /// A strip replays while this stays the same, so it tells apart all its peak readout does.
+    #[test]
+    fn a_peak_that_reads_differently_is_shown_differently() {
+        for (one, other) in [(0.00005, 0.0001002), (0.5, 0.51), (1.0, 1.0001)] {
+            assert_ne!(peak_shown(one), peak_shown(other), "{} and {}", db(one), db(other));
+        }
+        assert_eq!(peak_shown(0.5), peak_shown(0.5001));
     }
 
     #[test]

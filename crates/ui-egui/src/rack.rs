@@ -700,10 +700,15 @@ pub(super) fn layout_key(app: &LoopcraftApp, ui: &Ui) -> u64 {
 /// The rack's body: the rows, the graph editor when it is open, and the footer that adds a channel.
 pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, model: PanelModel, lights: &[u32]) {
     let pattern = app.session.pattern;
-    app.rack_stamps.follow(&app.session.project, app.session.project.channels.len(), |a, b, i| {
-        let id = b.channels.get(i).map_or(0, |ch| ch.id);
-        a.channels.get(i) == b.channels.get(i) && a.channel_audible(i) == b.channel_audible(i) && notes_of(a, pattern, id) == notes_of(b, pattern, id)
-    });
+    app.rack_stamps.follow(
+        &app.session.project,
+        app.session.project.channels.len(),
+        |p| p.channels.iter().any(|ch| ch.solo),
+        |a, b, i| {
+            let id = b.channels.get(i).map_or(0, |ch| ch.id);
+            a.channels.get(i) == b.channels.get(i) && notes_of(a, pattern, id) == notes_of(b, pattern, id)
+        },
+    );
     let length = app.session.project.pattern_len(pattern);
     // The rows bring their own inset, so the footer follows the last one a row's gap below it.
     let body = Stack::new().fill().gap(Gap::None).show(ui, |ui, _| {

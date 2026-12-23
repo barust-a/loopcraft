@@ -1114,7 +1114,7 @@ pub(crate) fn tools(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     let piano = &mut app.session.view.piano;
     Bar::new("Piano roll tools", BarKind::Tool).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
         let _ = Row::new()
-            .theme(crate::theme::Part::Bright.scope())
+            .theme(crate::theme::Part::Bright.scope(ui))
             .show(ui, |ui, _| Segmented::new("Tool", Bind::bound(&mut piano.tool), &tools).automation_key("piano.tool").show(ui));
         // The kind of note drawn: one of the two, or plain notes with both off.
         ToggleButton::new("Slide", Bind::bound(&mut piano.slide))

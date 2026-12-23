@@ -166,6 +166,11 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What the commands of one gesture share: the command and its `drag`.
+fn gesture_key(id: &str, params: &Value) -> Option<String> {
+    params.get("drag").and_then(Value::as_str).map(|drag| format!("{id}:{drag}"))
+}
+
 /// The colour theme. Serde data like the rest of the view, so agents can read and set it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -866,22 +871,26 @@ impl Session {
         result
     }
 
+    /// The project as the gesture in progress found it, the start of its undo step, when command `id` with `params`
+    /// carries that gesture on.
+    pub(crate) fn gesture_base(&self, id: &str, params: &Value) -> Option<&Arc<Project>> {
+        let key = gesture_key(id, params)?;
+        self.undo.last().filter(|_| self.last_drag.as_ref() == Some(&key)).map(|(began, ..)| began)
+    }
+
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
-        // A gesture-relative command in the gesture in progress applies its totals to the project
-        // as the gesture found it, the start of the gesture's undo step: a total clamps once.
-        let drag = params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}"));
+        let drag = gesture_key(id, params);
+        // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
         if cmd.from_gesture_base
             && cmd.history
-            && drag.is_some()
-            && drag == self.last_drag
-            && let Some((began, ..)) = self.undo.last()
+            && let Some(began) = self.gesture_base(id, params).cloned()
         {
-            self.project = began.clone();
+            self.project = began;
         }
         let result = (cmd.run)(self, params);
         if result.is_err() {

@@ -102,7 +102,7 @@ fn tool_bar(app: &mut LoopcraftApp, ui: &mut Ui) {
             })
             .collect();
         let picked = Row::new()
-            .theme(Part::Bright.scope())
+            .theme(Part::Bright.scope(ui))
             .show(ui, |ui, _| Segmented::new("Tool", Bind::given(app.session.view.arrange.tool), &entries).automation_key("playlist.tool").show(ui));
         if let Some(tool) = picked.inner.as_ref().and_then(|picked| picked.events.committed()) {
             app.session.view.arrange.tool = *tool;
@@ -118,7 +118,7 @@ fn tool_bar(app: &mut LoopcraftApp, ui: &mut Ui) {
             app.exec("options.autoScroll", json!({}));
         }
 
-        let _ = Row::new().theme(Part::Quiet.scope()).show(ui, |ui, _| captions(app, ui, &project));
+        let _ = Row::new().theme(Part::Quiet.scope(ui)).show(ui, |ui, _| captions(app, ui, &project));
 
         // The playlist's own snap, or Main: the toolbar's.
         if let Some(snap) = widgets::snap_picker(ui, "playlist.snap", app.session.view.snap, app.session.view.arrange.snap) {
@@ -301,7 +301,7 @@ fn picker_rows(app: &mut LoopcraftApp, ui: &mut Ui, project: &std::sync::Arc<Pro
         }
     };
     // One pick is framed as the pattern a click places; several are filled too.
-    let part = if app.session.view.arrange.pattern_picks.is_none() { Part::Framed.scope() } else { theme::own() };
+    let part = if app.session.view.arrange.pattern_picks.is_none() { Part::Framed.scope(ui) } else { theme::own(ui) };
     let shown = Row::new().fill().theme(part).show(ui, |ui, _| {
         List::new("Patterns")
             .select(SelectMode::Multi)

@@ -207,7 +207,8 @@ fn line_pad(ui: &Ui) -> Pad {
 /// The upper row, a step lighter than the lower, with a dark line between them.
 fn upper_row(app: &mut LoopcraftApp, ui: &mut Ui) {
     settle(ui);
-    let upper = || Stack::new().theme(Part::UpperRow.scope()).surface(SurfaceKind::Chrome).gap(Gap::None);
+    let part = Part::UpperRow.scope(ui);
+    let upper = || Stack::new().theme(part.clone()).surface(SurfaceKind::Chrome).gap(Gap::None);
     let pad = line_pad(ui);
     let line = || Row::new().fill_width().pad(pad).pad_edges(PadEdges::Block).roving(Roving::new(NavShape::Flat));
     // The surface reaches the ends of the bar; what stands on it keeps off its edges.
@@ -451,7 +452,7 @@ fn project_well(app: &mut LoopcraftApp, ui: &mut Ui) {
     } else {
         PROJECT_WELL
     };
-    built_apart(|| Stack::new().sizing(Sizing::FillHeight).width(width).gap(Gap::None).theme(Part::Shallow.scope()).surface(SurfaceKind::Well)).show(
+    built_apart(|| Stack::new().sizing(Sizing::FillHeight).width(width).gap(Gap::None).theme(Part::Shallow.scope(ui)).surface(SurfaceKind::Well)).show(
         ui,
         |ui, _| {
             let inputs = ProjectWell { file, dirty: app.session.dirty, title: &app.session.project.title };
@@ -477,7 +478,7 @@ fn project_labels(project: &mut ProjectWell<'_>, ui: &mut Ui) {
 
 /// Shows `key` as a quiet control, its glyph in the ink of a caption, and tells whether it was clicked.
 fn quiet_key(ui: &mut Ui, key: impl Fn() -> IconButton<'static>) -> bool {
-    built_apart(|| Row::new().sizing(Sizing::FillHeight).theme(Part::Quiet.scope()).center_line())
+    built_apart(|| Row::new().sizing(Sizing::FillHeight).theme(Part::Quiet.scope(ui)).center_line())
         .show(ui, |ui, _| key().show(ui).clicked())
         .inner
         .unwrap_or_default()
@@ -554,7 +555,8 @@ fn tempo(app: &mut LoopcraftApp, ui: &mut Ui) {
         .tooltip("Tempo. Drag, scroll or press Up or Down to change it. Hold Shift for fine changes. Page Up and Page Down take larger steps. Right-click for presets, half speed, tap tempo or automation.")
         .automation_key("transport.tempo");
     let mut tempo = Some(tempo);
-    let show = |ui: &mut Ui| built_apart(|| Row::new().theme(Part::Readout.scope())).show(ui, |ui, _| tempo.take().map(|tempo| tempo.show(ui))).inner.flatten();
+    let show =
+        |ui: &mut Ui| built_apart(|| Row::new().theme(Part::Readout.scope(ui))).show(ui, |ui, _| tempo.take().map(|tempo| tempo.show(ui))).inner.flatten();
     let Some(out) = with_env(ui, |env| env.wheel = Some(WheelScope::Free), show) else { return };
     for (to, key) in gesture::steps(&out.edit.events, "tempo") {
         app.exec("transport.tempo", keyed(json!({"bpm": to}), key));
@@ -742,7 +744,7 @@ fn whole_room(ui: &mut Ui) -> egui::Rect {
 fn readout_well(app: &mut LoopcraftApp, ui: &mut Ui, width: LeastWidth, readout: Readout) {
     let well = built_apart(|| Stack::new().sizing(Sizing::FillHeight).width(width).surface(SurfaceKind::Well).gap(Gap::None)).show(ui, |_, _| {});
     let room = well.output.rect.shrink(Env::of(ui).tokens.space.pad.chip);
-    built_apart(|| Stack::new().fill().theme(Part::Flush.scope())).show_at(ui, room, |ui, _| leave_room(app, ui, readout));
+    built_apart(|| Stack::new().fill().theme(Part::Flush.scope(ui))).show_at(ui, room, |ui, _| leave_room(app, ui, readout));
 }
 
 fn peak_lane(ui: &mut Ui, lane: egui::Rect, name: &'static str, key: &str, level: f32) {
@@ -775,10 +777,17 @@ fn show_at_end(ui: &mut Ui, mut text: Text, line: egui::Rect) {
 /// the last readings (or, once clicked, the voices and the rates), and the dropouts.
 fn load(app: &mut LoopcraftApp, ui: &mut Ui) {
     let (heard, meter) = (&app.heard, &app.load_meter);
-    let readings: Vec<u32> = meter.readings().iter().map(|reading| reading.to_bits()).collect();
-    // The frame rate moves in every frame, so it counts only where it shows.
+    // The frame rate moves in every frame: it counts where it shows, and the description takes it with each reading.
     let fps = meter.details.then(|| frame_rate(ui) as u32);
-    let shown = (percent_used(app) as u32, heard.voices, heard.sample_rate as u32, heard.load.dropouts(), meter.memory().map(f64::to_bits), readings, fps);
+    let shown = (
+        percent_used(app) as u32,
+        heard.voices,
+        heard.sample_rate as u32,
+        heard.load.dropouts(),
+        meter.memory().map(f64::to_bits),
+        meter.taken().to_bits(),
+        fps,
+    );
     kept(app, ui, "desk.load", hash_of(shown), load_readings);
 }
 
@@ -856,7 +865,7 @@ fn row_two(app: &mut LoopcraftApp, ui: &mut Ui) {
             well.width(MENU_WELL)
         } else {
             // Match the project label inset in the dense menu without shrinking the hit targets.
-            let well = well.theme(Part::Tile.scope()).pad(if dense { Pad::Chip } else { Pad::Tight }).sizing(Sizing::FillHeight);
+            let well = well.theme(Part::Tile.scope(ui)).pad(if dense { Pad::Chip } else { Pad::Tight }).sizing(Sizing::FillHeight);
             if app.chrome {
                 well.least_width(TITLE_MENU_WELL)
             } else if full {
@@ -897,8 +906,9 @@ fn row_two(app: &mut LoopcraftApp, ui: &mut Ui) {
     });
     group(ui, "snap", None, |ui| {
         let snap = app.session.view.snap;
-        built_apart(|| Row::new().theme(Part::Quiet.scope()).center_line()).show(ui, |ui, _| craft::ui::display::Icon::new(Icon::Magnet.id().into()).show(ui));
-        let clicked = built_apart(|| Row::new().theme(Part::Shallow.scope())).show(ui, |ui, _| {
+        built_apart(|| Row::new().theme(Part::Quiet.scope(ui)).center_line())
+            .show(ui, |ui, _| craft::ui::display::Icon::new(Icon::Magnet.id().into()).show(ui));
+        let clicked = built_apart(|| Row::new().theme(Part::Shallow.scope(ui))).show(ui, |ui, _| {
             let button = Button::new(snap.label())
                 .frame(ButtonFrame::Dropdown)
                 .align(HAlign::Start)
@@ -963,7 +973,7 @@ fn row_two(app: &mut LoopcraftApp, ui: &mut Ui) {
         rect.max.x = rect.max.x.max(ui.ctx().content_rect().right() - Env::of(ui).tokens.space.pad.chip);
     }
     let well =
-        built_apart(|| Row::new().fill().theme(Part::Shallow.scope()).surface(SurfaceKind::Well).pad(Pad::Control).pad_edges(PadEdges::Inline).center_line());
+        built_apart(|| Row::new().fill().theme(Part::Shallow.scope(ui)).surface(SurfaceKind::Well).pad(Pad::Control).pad_edges(PadEdges::Inline).center_line());
     on_whole_window(ui, |ui| {
         well.show_at(ui, rect, |ui, _| leave_room(app, ui, HINT));
     });
@@ -1102,7 +1112,7 @@ fn seek(app: &mut LoopcraftApp, ui: &mut Ui, track: Stack<'_>, sizing: Sizing) {
             .tooltip("Song position: drag or click to move the playhead")
             .automation_key("transport.seek")
     };
-    let mut track = Some(track.theme(Part::Rail.scope()));
+    let mut track = Some(track.theme(Part::Rail.scope(ui)));
     let out = with_env(
         ui,
         |env| {

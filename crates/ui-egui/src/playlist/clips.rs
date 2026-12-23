@@ -4,7 +4,7 @@
 //! waveform and fade ramps of a sound, the X where two clips cross over, a group's bracket), the
 //! gain and fade handles' edits, and the clip menu.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -542,7 +542,7 @@ fn take_move(app: &mut LoopcraftApp, project: &Project, edits: &EditEvents<ClipE
     let under = |i: &&usize| project.clips.get(**i).is_some_and(|c| c.track == track && (c.start as f32..=c.end() as f32).contains(&at));
     let Some((clip, c)) = clips.iter().rev().find(under).and_then(|i| Some((*i, project.clips.get(*i)?))) else { return };
     let from = (c.start, c.track);
-    let carried = super::Carried { clip, from, grab: at - c.start as f32, asked: std::cell::Cell::new(from), clips };
+    let carried = super::Carried { clip, from, grab: at - c.start as f32, asked: Cell::new(from), left: RefCell::new(Arc::clone(&app.session.project)), clips };
     app.playlist.carried = gesture::Placement::carry(ctx, app.session.revision, id, "clip", origin, carried);
     if app.playlist.carried.is_some() {
         app.playlist.taken = Some(id);

@@ -151,7 +151,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| {
             // Both grids fill their parent. Give them a shared column so they leave the rack
             // reachable on a wide desk and fit the room offered on a narrow one.
-            let column = widgets::picker_inset();
+            let column = widgets::picker_inset(ui);
             let column = if ui.available_width() > LeastWidth::WideDialog.points(&Env::of(ui).tokens) {
                 column.width(LeastWidth::WideDialog)
             } else {
