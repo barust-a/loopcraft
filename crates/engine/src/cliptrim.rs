@@ -180,7 +180,7 @@ impl Session {
 /// `clip` from `start` on, `len` ticks long, as a part of `whole`.
 fn part(clip: &Clip, start: Tick, len: Tick, whole: Untrimmed) -> Clip {
     let lead = whole.lead + f64::from(start) - f64::from(clip.start);
-    Clip { start, len, audio: AudioProps { untrimmed: Some(Untrimmed { lead, ..whole }), ..clip.audio }, ..clip.clone() }
+    Clip { start, len, audio: AudioProps { untrimmed: Some(Untrimmed { lead, ..whole }.clamped()), ..clip.audio }, ..clip.clone() }
 }
 
 fn whole_tick(ticks: f64) -> Option<Tick> {
@@ -551,6 +551,31 @@ mod tests {
         assert_keeps(&mut s, cut, 2.0..3.0, "trimmed");
     }
 
+    /// Checks that a clip that starts where the tempo and its pitch step plays on as it did when it is trimmed.
+    fn assert_trims_keep_a_clip_at_a_tempo_step(from: f32, to: f32, pitch: f32) {
+        for edge in ["start", "end"] {
+            let mut s = later_clip(3 * BEAT, &[]);
+            let channel = s.project.channels.last().unwrap().id;
+            automate(&mut s, Target::Tempo, &[(0, from), (BEAT, to)]);
+            automate(&mut s, Target::ChannelPitch { channel }, &[(0, 0.0), (BEAT, pitch)]);
+            let whole = s.project.clips[0].clone();
+            let cut = if edge == "start" { s.trim_start(&whole, 2 * BEAT, 1) } else { s.trim_end(&whole, 2 * BEAT, 1) };
+            let secs = |tick: Tick| song_secs(&s.project, f64::from(tick));
+            let kept = secs(cut.start)..secs(cut.end());
+            assert_keeps(&mut s, cut, kept, &format!("{from} to {to} BPM, pitch {pitch}, the {edge}"));
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_that_starts_at_a_tempo_step_plays_the_rest_where_it_was() {
+        // The step falls between two frames, or right on one.
+        for (from, to) in [(70.0, 70.0), (70.0, 90.0), (130.0, 140.0), (60.0, 90.0)] {
+            for pitch in [0.0, -12.0] {
+                assert_trims_keep_a_clip_at_a_tempo_step(from, to, pitch);
+            }
+        }
+    }
+
     #[test]
     fn a_start_grows_no_further_than_leaves_the_rest_as_it_was() {
         let looped = |mode: f32| vec![(sampler::LOOP, mode), (sampler::LOOP_START, 0.2), (sampler::LOOP_END, 0.5)];
@@ -689,6 +714,23 @@ mod tests {
         for beats in [1.0..2.0, 2.05..4.0] {
             let off = difference(&s, &before, beats.clone());
             assert!(off < 0.001, "{beats:?}: {off}, {:?}", s.project.clips);
+        }
+    }
+
+    #[test]
+    fn a_whole_play_at_the_end_of_time_is_still_there_in_the_reopened_file() {
+        let limit = f64::from(MAX_TICK);
+        let edits = [
+            ("playlist.split", json!({"clips": [0], "tick": 1})),
+            ("playlist.clipProps", json!({"clip": 0, "stretch": 4.0, "resample": true})),
+            ("playlist.cursorStartLater", json!({"tick": 0, "track": 0, "step": BEAT / 2})),
+        ];
+        for (command, params) in edits {
+            let mut s = reversed_clip(BEAT);
+            run(&mut s, "playlist.setClip", json!({"clip": 0, "untrimmed": {"lead": limit, "len": limit}}));
+            run(&mut s, command, params);
+            let mut reopened = (*s.project).clone();
+            assert_eq!((reopened.sanitise(), &reopened.clips), (Vec::new(), &s.project.clips), "{command}");
         }
     }
 

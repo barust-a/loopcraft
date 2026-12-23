@@ -166,7 +166,7 @@ fn the_channel_of_an_earlier_tick_is_written_in_place() {
         let mut copy = (*project).clone();
         automation_before(&project, pos).for_each(|(target, value)| copy.apply_automation(target, value));
         for at in 0..project.channels.len() {
-            realtime::channel_then(&mut then, &project, &project.channels, at, pos);
+            realtime::channel_then(&mut then, &project, (&project.channels, &[]), at, pos);
             let set = |ch: &Channel| (ch.pitch, (0..ch.plugin.kind.params().len()).map(|i| ch.plugin.get(i)).collect::<Vec<_>>());
             assert_eq!(set(&then.channels[at]), set(&copy.channels[at]), "channel {at} at {pos}");
         }

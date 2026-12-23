@@ -1035,6 +1035,7 @@ impl Voice {
         // The sampler's delay has gone by as far as the clip has, and still puts off its end.
         let waited = (self.delay.saturating_sub(at) as f64).min(played.floor());
         self.delay -= waited as usize;
+        self.counted = self.delay;
         self.gate += waited;
         if let Some(clip) = &mut self.clip {
             clip.left += waited;

@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, Mutex, TryLockError};
 
-use loopcraft_project::{Bars, Channel, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
+use loopcraft_project::{Bars, Channel, Clip, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
 
 use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
@@ -111,7 +111,7 @@ pub(crate) struct Live {
     moved: bool,
     /// What each controller of the project drives this block (`None`: nothing), worked out before
     /// the copy is put back; made as long as the project has controllers.
-    driven: Vec<Option<f32>>,
+    pub driven: Vec<Option<f32>>,
     /// What automation and the controllers send installed plugins this block, in the order they
     /// are read, so that the last for a parameter is what it is left at. Made with room for every
     /// curve and controller that drives one; the render hands it to the plugins ([`hosted::Sent`]).
@@ -126,14 +126,14 @@ pub(crate) struct Live {
 }
 
 /// Writes channel `at` of `stored` into its copy `then` as a clip that starts at song position
-/// `pos` plays it ([`crate::channel_at`]). What a controller drives stays as it is `now`: where that was then is not
-/// known. This allocates nothing.
-pub(crate) fn channel_then(then: &mut Project, stored: &Project, now: &[Channel], at: usize, pos: f64) {
+/// `pos` plays it ([`crate::channel_at`]). What a controller drives (`driven`) stays as it is `now`:
+/// where that was then is not known. This allocates nothing.
+pub(crate) fn channel_then(then: &mut Project, stored: &Project, (now, driven): (&[Channel], &[Option<f32>]), at: usize, pos: f64) {
     let (Some(channel), Some(stored_channel)) = (then.channels.get_mut(at), stored.channels.get(at)) else { return };
     restore_channel(channel, stored_channel);
     automation_before(stored, pos).for_each(|(target, value)| then.apply_automation(target, value));
     let (Some(channel), Some(now)) = (then.channels.get_mut(at), now.get(at)) else { return };
-    for (.., target) in controllers(stored) {
+    for ((.., target), _) in controllers(stored).zip(driven).filter(|(_, value)| value.is_some()) {
         match *target {
             Target::ChannelPitch { channel: id } if id == now.id => channel.pitch = now.pitch,
             Target::ChannelParam { channel: id, param } if id == now.id => {
@@ -192,7 +192,7 @@ impl Live {
             });
             let sent = curves.map(|curve| &curve.target).chain(controllers(project).map(|(.., target)| target));
             let sent = sent.filter(|target| project.plugin_param(target).is_some()).count();
-            let reversed = project.clips.iter().any(|c| matches!(c.source, ClipSource::Audio { .. }) && c.audio.reversed);
+            let reversed = project.clips.iter().any(Clip::plays_backwards);
             let then = (automated && reversed).then(|| Project { channels: copy.channels.clone(), ..Project::default() });
             Live {
                 project: copy,

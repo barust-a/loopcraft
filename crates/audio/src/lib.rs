@@ -630,6 +630,8 @@ pub struct Renderer {
     sent: hosted::Sent,
     /// Scratch for the channels of a reversed clip's voice in that block ([`Live::then`]).
     then: Option<Project>,
+    /// What the controllers drive in that block ([`Live::driven`]).
+    driven: Vec<Option<f32>>,
     /// The scratch of a block: a buffer and a sidechain bus per insert, the routing order (in
     /// `waiting`, [`ROUTED`] marks an insert that is in the order) and what the playhead passes.
     mix: Scratch,
@@ -889,6 +891,7 @@ impl Renderer {
             output_insert: None,
             live: None,
             then: None,
+            driven: Vec::new(),
             sent: hosted::Sent::default(),
             mix: Scratch::default(),
             peaks: Vec::new(),
@@ -1982,7 +1985,7 @@ impl Renderer {
                     let mut then = self.then.take();
                     let set = match (&mut then, &whole) {
                         (Some(then), Some(whole)) if !self.performing() => {
-                            realtime::channel_then(then, project, channels, ch, whole.start);
+                            realtime::channel_then(then, project, (channels, &self.driven), ch, whole.start);
                             &then.channels
                         }
                         _ => channels,
@@ -2546,11 +2549,13 @@ impl Renderer {
         // processes it ([`hosted::Sent`]).
         if let Some(live) = live.as_mut() {
             std::mem::swap(&mut self.sent, &mut live.sent);
+            std::mem::swap(&mut self.driven, &mut live.driven);
             self.then = live.then.take();
         }
         let unstaged = self.block(out, &project, live.as_ref().filter(|_| automated).map_or(&project, |live| &live.project));
         if let Some(live) = live.as_mut() {
             std::mem::swap(&mut self.sent, &mut live.sent);
+            std::mem::swap(&mut self.driven, &mut live.driven);
             live.then = self.then.take();
         }
         self.live = live;
@@ -3458,13 +3463,13 @@ fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, 
     automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| Some((&auto.target, placed_after(clip, auto, pos, project.tempo)?)))
 }
 
-/// The automation up to song position `pos`, or at the song's start.
+/// The automation that what started at song position `pos` plays: the block it started in most
+/// often began before it, so a step right there came too late.
 fn automation_before(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, f32)> {
     automation_at(project, pos.next_down().max(0.0))
 }
 
-/// The channel `id` as a clip that starts at song position `pos` plays it: the block it starts in
-/// begins before it, so a step right there comes too late for it.
+/// The channel `id` as a clip that starts at song position `pos` plays it ([`automation_before`]).
 pub fn channel_at(project: &Project, id: u32, pos: f64) -> Option<Channel> {
     let channel = project.channels.iter().find(|c| c.id == id)?.clone();
     let mut alone = Project { channels: vec![channel], ..Project::default() };

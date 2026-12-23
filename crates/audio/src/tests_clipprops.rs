@@ -1,5 +1,5 @@
 use super::*;
-use loopcraft_project::{AudioProps, Channel, Clip, Plugin, PluginKind, Untrimmed, sampler};
+use loopcraft_project::{AudioProps, AutoPoint, AutomationClip, Channel, Clip, CurveMode, EffectSlot, Plugin, PluginKind, Untrimmed, sampler};
 
 const RATE: usize = 8000;
 
@@ -183,4 +183,97 @@ fn a_part_of_a_reversed_clip_plays_what_the_whole_does_there() {
             }
         }
     }
+}
+
+/// A sound that is nowhere the same twice.
+fn rising() -> Vec<f32> {
+    (0..RATE * 4).map(|i| 0.1 + 0.2 * i as f32 / RATE as f32).collect()
+}
+
+/// Has a curve hold the pitch of the last channel at 0, and an octave up from tick `at` on.
+fn octave_up_from(p: &mut Project, at: u32) {
+    let target = Target::ChannelPitch { channel: p.channels.last().unwrap().id };
+    let scale = p.automation_scale(&target).unwrap();
+    let point = |tick, pitch| AutoPoint { tick, value: scale.level(pitch), mode: CurveMode::Hold, ..AutoPoint::default() };
+    p.automation.push(AutomationClip { points: vec![point(0, 0.0), point(at, 12.0)], target, ..AutomationClip::default() });
+    let (index, clip) = (p.automation.len() - 1, p.clips[0].clone());
+    p.clips.push(Clip { track: 1, start: 0, len: PPQ * 4, source: ClipSource::Automation { index }, audio: AudioProps::default(), ..clip });
+}
+
+/// Two seconds of the song from tick `from` on, in blocks of 128 frames.
+fn heard_from(project: &Arc<Project>, bank: &Arc<SampleBank>, from: u32) -> Vec<f32> {
+    let mut r = Renderer::new(project.clone(), bank.clone(), RATE as f32);
+    r.mode = PlayMode::Song;
+    r.seek(f64::from(from));
+    r.play();
+    let mut out = vec![0.0f32; 2 * 2 * RATE];
+    out.chunks_mut(2 * 128).for_each(|block| r.render(block));
+    out
+}
+
+fn furthest(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn a_reversed_clip_keeps_the_settings_its_whole_play_starts_with() {
+    // From before the clip, whose first block starts right at the step, and from inside the clip past the step.
+    for (step, from) in [(PPQ, 0), (PPQ * 3 / 2, PPQ * 2)] {
+        for untrimmed in [None, Some(Untrimmed { lead: 0.0, len: f64::from(PPQ * 3) })] {
+            let (mut project, bank) = song(rising(), AudioProps { reversed: true, untrimmed, ..AudioProps::default() });
+            let p = Arc::make_mut(&mut project);
+            (p.clips[0].start, p.clips[0].len) = (PPQ, PPQ * 2);
+            // A frame is a 64th of a tick, so a block starts right on every beat.
+            p.tempo = 78.125;
+            let mut kept = project.clone();
+            octave_up_from(Arc::make_mut(&mut kept), PPQ * 5);
+            octave_up_from(Arc::make_mut(&mut project), step);
+            let (heard, want) = (heard_from(&project, &bank, from), heard_from(&kept, &bank, from));
+            let off = furthest(&heard, &want);
+            assert!(furthest(&want, &vec![0.0; want.len()]) > 0.1 && off < 1e-3, "a step at {step}, from {from}, {untrimmed:?}: {off}");
+        }
+    }
+}
+
+#[test]
+fn a_controller_that_is_off_leaves_a_trimmed_reversed_clip_the_pitch_it_started_with() {
+    let trimmed = AudioProps { reversed: true, untrimmed: Some(Untrimmed { lead: f64::from(PPQ), len: f64::from(PPQ * 3) }), ..AudioProps::default() };
+    let (mut project, bank) = song(rising(), trimmed);
+    let p = Arc::make_mut(&mut project);
+    (p.clips[0].start, p.clips[0].len) = (PPQ, PPQ * 2);
+    octave_up_from(p, PPQ / 2);
+    let want = heard_from(&project, &bank, 0);
+    let link = Some(Target::ChannelPitch { channel: project.channels.last().unwrap().id });
+    let controller = |enabled| EffectSlot { plugin: Plugin::new(PluginKind::PeakController), link: link.clone(), enabled, ..EffectSlot::default() };
+    let with = |enabled| {
+        let mut project = project.clone();
+        Arc::make_mut(&mut project).mixer[5].effects.push(controller(enabled));
+        heard_from(&project, &bank, 0)
+    };
+    assert!(furthest(&want, &vec![0.0; want.len()]) > 0.1 && furthest(&with(false), &want) < 1e-6, "off: {}", furthest(&with(false), &want));
+    assert!(furthest(&with(true), &want) > 0.01, "on, it drives the pitch");
+}
+
+#[test]
+fn a_note_cuts_off_a_trimmed_reversed_clip_of_a_late_sampler_where_it_starts() {
+    let trimmed = AudioProps { reversed: true, untrimmed: Some(Untrimmed { lead: f64::from(PPQ), len: f64::from(PPQ * 3) }), ..AudioProps::default() };
+    let (mut project, bank) = song(rising(), trimmed);
+    let p = Arc::make_mut(&mut project);
+    (p.clips[0].start, p.clips[0].len) = (PPQ, PPQ * 2);
+    let channel = p.channels.last_mut().unwrap();
+    // The delay is over before the clip starts, and later than the note in frames.
+    channel.plugin.set(sampler::ENV_DELAY, 0.5);
+    channel.settings.max_voices = 1.0;
+    let (id, clip) = (channel.id, p.clips[0].clone());
+    let alone = render_offline(project.clone(), bank.clone(), RATE as u32, PlayMode::Song, 0.0).channels.swap_remove(0);
+    let p = Arc::make_mut(&mut project);
+    let note = loopcraft_project::Note { start: 0, len: PPQ, key: 60, ..Default::default() };
+    p.patterns[0].notes.insert(id, vec![note]);
+    // Two ticks on, in the block the clip starts in.
+    p.clips.push(Clip { track: 1, start: PPQ + 2, len: PPQ, source: ClipSource::Pattern { index: 0 }, audio: AudioProps::default(), ..clip });
+    let cut = render_offline(project, bank, RATE as u32, PlayMode::Song, 0.0).channels.swap_remove(0);
+    let (starts, note) = (RATE, RATE + 2 * RATE / PPQ as usize);
+    assert!(alone[starts + 50..note].iter().all(|x| x.abs() > 0.05));
+    assert!(furthest(&alone[..note], &cut[..note]) < 1e-3, "it plays until the note");
+    assert!(cut[note + RATE / 10..note + RATE / 5].iter().all(|x| x.abs() < 1e-3), "and no longer");
 }

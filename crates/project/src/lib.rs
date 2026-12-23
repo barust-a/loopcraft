@@ -327,6 +327,12 @@ impl Untrimmed {
         let limit = f64::from(MAX_TICK);
         self.lead.abs() <= limit && (0.0..=limit).contains(&self.len)
     }
+
+    /// With both ends in the range a file keeps, as a clip's own ticks stop at its end.
+    pub fn clamped(self) -> Self {
+        let limit = f64::from(MAX_TICK);
+        Self { lead: self.lead.clamp(-limit, limit), len: self.len.clamp(0.0, limit) }
+    }
 }
 
 impl Default for AudioProps {
@@ -882,7 +888,7 @@ impl Clip {
     /// shortcut: a reversed clip without an untrimmed play is cut as if it played forwards (#335).
     pub fn source_after(&self, by: Tick) -> (Tick, Option<Untrimmed>) {
         match self.audio.untrimmed.filter(|_| self.plays_backwards()) {
-            Some(whole) => (self.offset, Some(Untrimmed { lead: whole.lead + f64::from(by), ..whole })),
+            Some(whole) => (self.offset, Some(Untrimmed { lead: whole.lead + f64::from(by), ..whole }.clamped())),
             None => (self.offset.saturating_add(by).min(MAX_TICK), None),
         }
     }
