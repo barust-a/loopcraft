@@ -493,8 +493,9 @@ fn a_voice_turned_around_far_into_a_tiny_ping_pong_loop_plays_what_the_whole_doe
         let whole = from(0);
         for played in [10, 3000, 3001, 3002, 3003, 5000] {
             // (Past the envelope's half-millisecond attack.)
-            let off = from(played)[20..].iter().zip(&whole[played + 20..]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-            assert!(off < 0.001, "{frames} frames on key {key} from {played}: {off}");
+            let (rest, want) = (from(played), &whole[played..]);
+            assert_eq!(rest.len(), want.len(), "{frames} frames on key {key} from {played}");
+            assert!(rest.iter().zip(want).skip(20).all(|(a, b)| near(*a, *b, 0.001)), "{frames} frames on key {key} from {played}");
         }
     }
 }
