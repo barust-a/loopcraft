@@ -3531,10 +3531,15 @@ fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, 
     automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| Some((&auto.target, placed_after(clip, auto, pos, project.tempo)?)))
 }
 
-/// The automation that what started at song position `pos` plays: the block it started in most
-/// often began before it, so a step right there came too late.
+/// The automation that what started at song position `pos` plays: that of the placements there. The
+/// block it started in most often began before it, so a step right there came too late, unless its
+/// placement starts there too.
 fn automation_before(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, f32)> {
-    automation_at(project, pos.next_down().max(0.0))
+    let pos = pos.max(0.0);
+    automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| {
+        let read = pos.next_down().max(f64::from(clip.start));
+        Some((&auto.target, placed_after(clip, auto, read, project.tempo)?))
+    })
 }
 
 /// The channel `id` as a clip that starts at song position `pos` plays it ([`automation_before`]).

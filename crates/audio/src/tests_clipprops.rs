@@ -192,12 +192,17 @@ fn rising() -> Vec<f32> {
 
 /// Has a curve hold the pitch of the last channel at 0, and an octave up from tick `at` on.
 fn octave_up_from(p: &mut Project, at: u32) {
+    place_pitches(p, &[(0, 0.0), (at, 12.0)], (0, PPQ * 4));
+}
+
+/// Places a curve from tick `start` to `end` that holds the last channel at each of the `pitches` until the next.
+fn place_pitches(p: &mut Project, pitches: &[(u32, f32)], (start, end): (u32, u32)) {
     let target = Target::ChannelPitch { channel: p.channels.last().unwrap().id };
     let scale = p.automation_scale(&target).unwrap();
-    let point = |tick, pitch| AutoPoint { tick, value: scale.level(pitch), mode: CurveMode::Hold, ..AutoPoint::default() };
-    p.automation.push(AutomationClip { points: vec![point(0, 0.0), point(at, 12.0)], target, ..AutomationClip::default() });
+    let point = |&(tick, pitch): &(u32, f32)| AutoPoint { tick, value: scale.level(pitch), mode: CurveMode::Hold, ..AutoPoint::default() };
+    p.automation.push(AutomationClip { points: pitches.iter().map(point).collect(), target, ..AutomationClip::default() });
     let (index, clip) = (p.automation.len() - 1, p.clips[0].clone());
-    p.clips.push(Clip { track: 1, start: 0, len: PPQ * 4, source: ClipSource::Automation { index }, audio: AudioProps::default(), ..clip });
+    p.clips.push(Clip { track: 1, start, len: end - start, source: ClipSource::Automation { index }, audio: AudioProps::default(), ..clip });
 }
 
 /// Two seconds of the song from tick `from` on, in blocks of 128 frames.
@@ -231,6 +236,28 @@ fn a_reversed_clip_keeps_the_settings_its_whole_play_starts_with() {
             let (heard, want) = (heard_from(&project, &bank, from), heard_from(&kept, &bank, from));
             let off = furthest(&heard, &want);
             assert!(furthest(&want, &vec![0.0; want.len()]) > 0.1 && off < 1e-3, "a step at {step}, from {from}, {untrimmed:?}: {off}");
+        }
+    }
+}
+
+#[test]
+fn a_reversed_clip_starts_with_the_automation_placed_where_it_does() {
+    // Played from before the clip, from right where it starts, and from inside it.
+    for from in [0, PPQ, PPQ * 2] {
+        for untrimmed in [None, Some(Untrimmed { lead: 0.0, len: f64::from(PPQ * 3) })] {
+            let (mut project, bank) = song(rising(), AudioProps { reversed: true, untrimmed, ..AudioProps::default() });
+            let p = Arc::make_mut(&mut project);
+            (p.clips[0].start, p.clips[0].len) = (PPQ, PPQ * 2);
+            // A frame is a 64th of a tick, so a block starts right on every beat.
+            p.tempo = 78.125;
+            let mut kept = project.clone();
+            place_pitches(Arc::make_mut(&mut kept), &[(0, 12.0)], (0, PPQ * 4));
+            let p = Arc::make_mut(&mut project);
+            place_pitches(p, &[(0, 12.0)], (PPQ, PPQ * 4));
+            place_pitches(p, &[(0, -5.0)], (0, PPQ));
+            let (heard, want) = (heard_from(&project, &bank, from), heard_from(&kept, &bank, from));
+            let off = furthest(&heard, &want);
+            assert!(furthest(&want, &vec![0.0; want.len()]) > 0.1 && off < 1e-3, "from {from}, {untrimmed:?}: {off}");
         }
     }
 }

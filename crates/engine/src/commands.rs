@@ -267,7 +267,7 @@ pub const CORE: &[Command] = &[
         "Change clip",
         "",
         "",
-        "clip, track?, start?, len?, offset?, untrimmed? ({lead, len} in ticks: the whole play a trimmed reversed clip is a part of, null for none), muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
+        "clip, track?, start?, len? (moves the end; a reversed clip grows no further than its sample), offset?, untrimmed? ({lead, len} in ticks: the whole play a trimmed reversed clip is a part of, null for none), muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
         playlist_set_clip,
     ),
     cmd("playlist.removeClip", "Delete clip", "", "", "clip", playlist_remove_clip),
@@ -1091,7 +1091,9 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
         clip.audio.untrimmed = untrimmed(whole, &clip)?;
     }
     if let Some(v) = tick(p, "len") {
-        clip.len = v.max(1);
+        // An offset or a whole play given with it says what the clip plays: it is taken as it is.
+        let as_given = p.get("offset").is_some() || p.get("untrimmed").is_some();
+        clip = if as_given { Clip { len: v.max(1), ..clip } } else { s.trim_end(&clip, clip.start.saturating_add(v), 1) };
         if matches!(clip.source, ClipSource::Automation { .. }) {
             let restored = (clip.len, clip.offset) == (original_len, original_offset);
             clip.audio.automation_trimmed = if restored { audio.automation_trimmed } else { Some(true) };
