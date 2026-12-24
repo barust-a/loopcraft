@@ -25,7 +25,7 @@ use loopcraft_engine::views::Tool;
 use loopcraft_project::{CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project};
 use serde_json::{Value, json};
 
-use super::{ClipDrag, ClipMenuAt};
+use super::{ClipDrag, ClipMenuAt, ClipPlace, ReversedDrag};
 use crate::{LoopcraftApp, autocurve, gesture, grid, plots, rack};
 
 /// The clip menu's rows are `playlist.menu.<item>`; an automation point's are `playlist.point.<item>`.
@@ -669,46 +669,67 @@ fn clip_edits(app: &mut LoopcraftApp, ctx: &egui::Context, edits: &EditEvents<Cl
 /// Applies a trim or a slip of a reversed clip, worked out from what it was at the press, so that a
 /// drag out and back leaves it as it was, also off the grid. Whether `edit` was one.
 fn reversed_edit(app: &mut LoopcraftApp, ctx: &egui::Context, edit: &ClipEdit, key: Option<&str>) -> bool {
-    let (ClipEdit::Trim { clip, .. } | ClipEdit::Slip { clip, .. }) = edit else { return false };
-    let index = clip.0 as usize;
+    let (ClipEdit::Trim { clip, delta, .. } | ClipEdit::Slip { clip, delta }) = edit else { return false };
+    let (index, come) = (clip.0 as usize, grid::app_tick(*delta).round() as i64);
     let Some(now) = app.session.project.clips.get(index).filter(|clip| clip.plays_backwards()) else { return false };
-    let held = app.playlist.dragged.as_ref().filter(|held| Some(held.key.as_str()) == key).and_then(|held| held.reversed_from.clone());
     let (origin, pointer) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
     let spot = |pos: Option<Pos2>| pos.map(|pos| (pos.x, app.playlist.view.start));
-    let (whole, pressed) = held.unwrap_or_else(|| (now.clone(), spot(origin)));
-    let Some(cut) = reversed_cut(&app.session, &whole, edit) else { return false };
-    let cut = if pressed.is_some() && pressed == spot(pointer) { whole.clone() } else { cut };
-    if cut == *now {
-        return true;
+    let held = app.playlist.dragged.as_ref().filter(|held| Some(held.key.as_str()) == key);
+    let from = held.map_or_else(|| ReversedDrag { whole: now.clone(), done: 0, pressed: spot(origin), left: place(now) }, |held| held.reversed(now));
+    let Some(cut) = reversed_cut(&app.session, &from.whole, edit, come.saturating_sub(from.done)) else { return false };
+    let cut = if from.pressed.is_some() && from.pressed == spot(pointer) { from.whole.clone() } else { cut };
+    if cut != *now {
+        let mut params = json!({"clip": index, "start": cut.start, "len": cut.len, "offset": cut.offset, "untrimmed": cut.audio.untrimmed});
+        if let Some(key) = key {
+            params["drag"] = json!(key);
+        }
+        if app.clip_command("playlist.setClip", params).is_none() {
+            return true;
+        }
     }
-    let mut params = json!({"clip": index, "start": cut.start, "len": cut.len, "offset": cut.offset, "untrimmed": cut.audio.untrimmed});
-    if let Some(key) = key {
-        params["drag"] = json!(key);
-    }
-    if app.clip_command("playlist.setClip", params).is_some() {
-        app.playlist.dragged = key.map(|key| ClipDrag {
-            key: key.into(),
-            ticks: 0,
-            tracks: 0,
-            moving: Vec::new(),
-            revision: app.session.revision,
-            stretch_from: None,
-            reversed_from: Some((whole, pressed)),
-        });
-    }
+    let left = place(&app.session.project.clips[index]);
+    app.playlist.dragged = key.map(|key| ClipDrag {
+        key: key.into(),
+        ticks: come,
+        tracks: 0,
+        moving: Vec::new(),
+        revision: app.session.revision,
+        stretch_from: None,
+        reversed_from: Some(ReversedDrag { left, ..from }),
+    });
     true
 }
 
-/// What a trim or a slip makes of the reversed clip `whole`; `None` for any other edit.
-fn reversed_cut(session: &loopcraft_engine::Session, whole: &Clip, edit: &ClipEdit) -> Option<Clip> {
-    let at = |t: Tick| grid::app_tick(t).round() as i64;
-    let moved = |from: u32, by: i64| i64::from(from).saturating_add(by).clamp(0, i64::from(u32::MAX)) as u32;
+impl ClipDrag {
+    /// What this drag's next step is worked out from: the clip `now`, and no longer the one at the
+    /// press, once another command placed it elsewhere.
+    fn reversed(&self, now: &Clip) -> ReversedDrag {
+        match &self.reversed_from {
+            Some(from) if from.left == place(now) => ReversedDrag { whole: placed(now, place(&from.whole)), ..from.clone() },
+            _ => ReversedDrag { whole: now.clone(), done: self.ticks, pressed: None, left: place(now) },
+        }
+    }
+}
+
+fn place(clip: &Clip) -> ClipPlace {
+    (clip.start, clip.len, clip.offset, clip.audio.untrimmed)
+}
+
+fn placed(clip: &Clip, (start, len, offset, untrimmed): ClipPlace) -> Clip {
+    let mut clip = Clip { start, len, offset, ..clip.clone() };
+    clip.audio.untrimmed = untrimmed;
+    clip
+}
+
+/// What a trim or a slip of `by` ticks makes of the reversed clip `whole`; `None` for any other edit.
+fn reversed_cut(session: &loopcraft_engine::Session, whole: &Clip, edit: &ClipEdit, by: i64) -> Option<Clip> {
+    let moved = |from: u32| i64::from(from).saturating_add(by).clamp(0, i64::from(u32::MAX)) as u32;
     match edit {
         ClipEdit::Trim { kind: TrimKind::Stretch, .. } => None,
-        ClipEdit::Trim { delta, .. } | ClipEdit::Slip { delta, .. } if at(*delta) == 0 => Some(whole.clone()),
-        ClipEdit::Trim { edge: ClipEdge::In, delta, .. } => Some(session.trim_start(whole, moved(whole.start, at(*delta)), 1)),
-        ClipEdit::Trim { delta, .. } => Some(session.trim_end(whole, moved(whole.end(), at(*delta)), 1)),
-        ClipEdit::Slip { delta, .. } => Some(session.slide_reversed(whole, at(-*delta))),
+        ClipEdit::Trim { .. } | ClipEdit::Slip { .. } if by == 0 => Some(whole.clone()),
+        ClipEdit::Trim { edge: ClipEdge::In, .. } => Some(session.trim_start(whole, moved(whole.start), 1)),
+        ClipEdit::Trim { .. } => Some(session.trim_end(whole, moved(whole.end()), 1)),
+        ClipEdit::Slip { .. } => Some(session.slide_reversed(whole, by.saturating_neg())),
         _ => None,
     }
 }
