@@ -157,6 +157,14 @@ fn restore_params(live: &mut Plugin, stored: &Plugin) {
 }
 
 impl Live {
+    /// Sets the pitch of channel `ch` in the copy, over what automation wrote.
+    pub fn set_pitch(&mut self, ch: usize, pitch: f32) {
+        if let Some(channel) = self.project.channels.get_mut(ch) {
+            channel.pitch = pitch;
+            self.moved = true;
+        }
+    }
+
     /// `None` for a project without automation clips or linked Peak Controllers: it plays as it is stored.
     pub fn of(project: &Project) -> Option<Live> {
         let automated = project.clips.iter().any(|c| matches!(c.source, ClipSource::Automation { .. }));

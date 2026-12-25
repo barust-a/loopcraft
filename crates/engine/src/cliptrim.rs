@@ -3,10 +3,11 @@
 //! A reversed clip starts as far into its sample as it is long, so one that lost an edge remembers
 //! the whole play it is a part of ([`Untrimmed`]), and the trims only move its edges over that.
 
-use loopcraft_audio::{channel_at, clip_drift, song_secs, tempo_after};
+use loopcraft_audio::{channel_at, clip_scatter, song_secs, tempo_after};
 use loopcraft_project::{AudioProps, Channel, Clip, ClipSource, MAX_TICK, PPQ, TEMPO_RANGE, Tick, Untrimmed, sampler};
 
 use crate::Session;
+use crate::clips::start_delay;
 
 impl Session {
     /// `clip` with its start moved to `to`, as near as its source and the `least` ticks it keeps allow.
@@ -59,6 +60,15 @@ impl Session {
         end.map_or(clip.offset, |end| (end.round() as Tick).max(clip.offset))
     }
 
+    /// How many ticks from its start the reversed `clip` plays its sample: it is silent after.
+    pub(crate) fn trimmed_heard(&self, clip: &Clip) -> Tick {
+        let Some(play) = self.backwards(clip).filter(|play| !play.goes_round()) else { return clip.len };
+        if play.is_silent() {
+            return 0;
+        }
+        first_tick(clip.start, clip.end(), |tick| self.position(&play, tick) <= play.lowest + NOISE) - clip.start
+    }
+
     /// The whole play of `clip` when it is reversed; `None` for one that plays forwards.
     fn backwards(&self, clip: &Clip) -> Option<Backwards> {
         let ClipSource::Audio { channel: id } = clip.source else { return None };
@@ -73,7 +83,7 @@ impl Session {
         let tempo = f64::from(tempo_after(&self.project, start.max(0.0)));
         let scale = tempo_stretch(stored, self.project.tempo) * tempo / f64::from(self.project.tempo.max(1.0));
         let (sample, looped) = self.region(clip, &channel, scale);
-        let (drawn, detune) = clip_drift(&channel.plugin);
+        let (detune, drawn) = clip_scatter(&channel.plugin);
         let (rate, shift) = (sampler_rate(&channel) * detune, drawn * sample);
         let lowest = f64::from(clip.offset) + shift;
         let from = (lowest + whole.len * rate).min(sample);
@@ -87,7 +97,7 @@ impl Session {
             looped,
             rate,
             ticks_per_sec: tempo * f64::from(PPQ) / 60.0,
-            delay: f64::from(channel.plugin.get(sampler::ENV_DELAY)),
+            delay: start_delay(clip, &channel.plugin),
             channel,
         };
         play.top = self.position(&play, clip.start).clamp(from, sample.max(from));
@@ -850,6 +860,118 @@ mod tests {
         for beats in [1.0..2.0, 2.05..4.0] {
             let off = difference(&s, &before, beats.clone());
             assert!(off < 0.001, "{beats:?}: {off}, {:?}", s.project.clips);
+        }
+    }
+
+    /// The most that the song differs from `before`, but for the fades of a part that ends or starts
+    /// at one of the `cuts`. (Its sound may be a frame off: [`difference`].)
+    fn changed(s: &Session, before: &[f32], cuts: &[Tick]) -> f32 {
+        let after = played(s);
+        let near = |i: usize| cuts.iter().any(|cut| i.abs_diff(*cut as usize * TICK) < RATE as usize / 20);
+        let at = |i: usize| after.get(i).copied().unwrap_or_default();
+        let kept = || (1..before.len() - 1).filter(|i| !near(*i));
+        kept().map(|i| (i - 1..=i + 1).map(|j| (before[i] - at(j)).abs()).fold(f32::MAX, f32::min)).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_cut_anywhere_plays_what_it_played() {
+        let samplers: [(&str, f32, &[(usize, f32)]); 7] = [
+            ("as it is", 0.0, &[]),
+            ("a fifth up", 7.0, &[]),
+            ("a fifth down", -7.0, &[]),
+            ("looping", 0.0, &[(sampler::LOOP, 1.0), (sampler::LOOP_START, 0.4), (sampler::LOOP_END, 0.6)]),
+            ("back and forth", 0.0, &[(sampler::LOOP, 2.0), (sampler::LOOP_START, 0.4), (sampler::LOOP_END, 0.6)]),
+            ("detuned, from a random start", 0.0, &[(sampler::DETUNE, 80.0), (sampler::RANDOM_START, 0.3)]),
+            ("played backwards", 0.0, &[(sampler::REVERSE, 1.0)]),
+        ];
+        let mut trimmed = 0;
+        for (what, pitch, params) in samplers {
+            for edge in ["start", "end", "both"] {
+                let mut s = later_clip(4 * BEAT, params);
+                s.edit().channels.last_mut().unwrap().pitch = pitch;
+                let mut clip = s.project.clips[0].clone();
+                if edge != "end" {
+                    clip = s.trim_start(&clip, BEAT * 3 / 2, 1);
+                }
+                if edge != "start" {
+                    clip = s.trim_end(&clip, BEAT * 9 / 2, 1);
+                }
+                // (One that plays the same as a whole clip is one again, and cut as that is.)
+                if clip.audio.untrimmed.is_none() {
+                    continue;
+                }
+                trimmed += 1;
+                clip.audio.fade_out = BEAT / 4;
+                s.edit().clips[0] = clip;
+                let before = played(&s);
+                assert!(before.iter().any(|x| x.abs() > 0.1), "{what}");
+                for at in [BEAT * 3 / 2 + 1, 2 * BEAT + 7, 3 * BEAT, 4 * BEAT] {
+                    let edits = [
+                        ("playlist.sliceClip", json!({"clip": 0, "tick": at})),
+                        ("playlist.insertSpace", json!({"tick": at, "len": BEAT})),
+                        ("playlist.copyTime", json!({"start": at, "end": 8 * BEAT})),
+                    ];
+                    for (command, params) in edits {
+                        let clips = s.project.clips.clone();
+                        run(&mut s, command, params);
+                        if command == "playlist.insertSpace" {
+                            assert_eq!(s.project.clips.len(), 2, "{what}, {edge}, at {at}");
+                            run(&mut s, "playlist.deleteSpace", json!({"tick": at, "len": BEAT}));
+                        } else if command == "playlist.copyTime" {
+                            // The part copied takes the place of what it was copied from.
+                            run(&mut s, "playlist.deleteSpace", json!({"tick": at, "len": 8 * BEAT}));
+                            run(&mut s, "playlist.pasteTime", json!({"at": at}));
+                        }
+                        let off = changed(&s, &before, &[at]);
+                        assert!(off < 0.01, "{what}, trimmed at {edge}, {command} at {at}: {off}, {:?}", s.project.clips);
+                        s.edit().clips = clips;
+                    }
+                }
+            }
+        }
+        assert!(trimmed >= 14, "{trimmed} clips stayed trimmed");
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_cut_in_its_silence_keeps_the_fade_it_was_in() {
+        let mut s = later_clip(4 * BEAT, &[]);
+        // An octave up its sound ends a beat and a half in, on its way through a long fade out.
+        s.edit().channels.last_mut().unwrap().pitch = 12.0;
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "fade_out": 7 * BEAT / 2}));
+        trim(&mut s, "playlist.cursorStartLater", BEAT);
+        assert!(s.project.clips[0].audio.untrimmed.is_some());
+        let before = played(&s);
+        for at in [5 * BEAT / 2, 3 * BEAT, 4 * BEAT] {
+            run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": at}));
+            assert_eq!(s.project.clips.len(), 2);
+            let off = changed(&s, &before, &[at]);
+            assert!(off < 0.001, "cut at {at}: {off}, {:?}", s.project.clips);
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    #[test]
+    fn a_part_cut_off_a_reversed_clip_is_trimmed_as_any_other() {
+        for (pitch, at) in [(0.0, 2 * BEAT), (12.0, 3 * BEAT / 2), (12.0, 4 * BEAT), (-7.0, 3 * BEAT)] {
+            let mut s = later_clip(4 * BEAT, &[]);
+            s.edit().channels.last_mut().unwrap().pitch = pitch;
+            run(&mut s, "playlist.clipProps", json!({"clip": 0, "fade_out": 2 * BEAT}));
+            run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": at}));
+            let before = played(&s);
+            for i in 0..s.project.clips.len() {
+                let clip = s.project.clips[i].clone();
+                let middle = clip.start + clip.len / 2;
+                let start = s.trim_start(&clip, middle, 1);
+                assert_eq!((start.start, start.end()), (middle, clip.end()));
+                s.edit().clips[i] = start.clone();
+                let kept = &before[..];
+                let after = played(&s);
+                let sounds = middle as usize * TICK + RATE as usize / 20..(clip.end() as usize * TICK).min(after.len()) - 2;
+                let off = sounds.map(|j| (j - 1..=j + 1).map(|k| (kept[j] - after[k]).abs()).fold(f32::MAX, f32::min)).fold(0.0, f32::max);
+                assert!(off < 0.01, "{pitch} {at}: {off} {clip:?} {start:?}");
+                assert_eq!(s.trim_start(&start, clip.start, 1), clip, "it takes back what it gave up");
+                s.edit().clips[i] = clip;
+            }
         }
     }
 

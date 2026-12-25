@@ -19,6 +19,9 @@ use crate::{SampleBank, cutoff_hz, key_ratio};
 
 /// The furthest a glide bends a voice from its own key, in semitones.
 const MAX_BEND: f32 = 48.0;
+/// The furthest the channel's pitch moves a held note from the pitch it started at: from one end
+/// of the channel's range (48 semitones either way) to the other.
+const MAX_HELD_MOVE: f32 = 96.0;
 /// The furthest a portamento note starts from its own key ([`Voice::glide_in`]): from one end
 /// of the keyboard to the other, with the fine pitch of both notes. Its pitch stays on the keyboard.
 const MAX_GLIDE_IN: f32 = 130.0;
@@ -194,16 +197,18 @@ fn cubic(buf: &AudioBuffer, pos: f64) -> (f32, f32) {
     }
 }
 
-/// What a sampler draws at random for the audio clips it plays, always the same: how far into its
-/// region they start, as a share of it, and how many times as fast they play.
-pub fn clip_drift(sampler: &Plugin) -> (f64, f64) {
-    let seed = u32::from(sampler.get(sampler::ROOT) as u8);
-    (f64::from(sampler.get(sampler::RANDOM_START) * drawn(seed)), wobbled(sampler.get(sampler::DETUNE), seed))
+/// How many times as fast a note drawn from `seed` plays when it may be `cents` off its pitch.
+fn detune(cents: f32, seed: u32) -> f64 {
+    f64::from(key_ratio(cents / 100.0 * (drawn(seed ^ 0x5bd1_e995) * 2.0 - 1.0)))
 }
 
-/// The speed that `cents` of detune give a note of `seed`.
-fn wobbled(cents: f32, seed: u32) -> f64 {
-    f64::from(key_ratio(cents / 100.0 * (drawn(seed ^ 0x5bd1_e995) * 2.0 - 1.0)))
+/// What an audio clip draws from the sampler `p` it plays, each time it plays ([`Playhead::scatter`],
+/// from its root key): how many times as fast DETUNE makes it, and how far into its region (as a
+/// part of it) RANDOM START moves it.
+pub fn clip_scatter(p: &Plugin) -> (f64, f64) {
+    let seed = u32::from(p.get(sampler::ROOT) as u8);
+    let (wobble, roam) = (p.get(sampler::DETUNE), p.get(sampler::RANDOM_START));
+    (if wobble == 0.0 { 1.0 } else { detune(wobble, seed) }, f64::from(roam) * f64::from(drawn(seed)))
 }
 
 impl Playhead {
@@ -237,7 +242,7 @@ impl Playhead {
             self.pos = self.home + self.roam * f64::from(drawn(seed));
         }
         if self.wobble != 0.0 {
-            self.step = self.pace * wobbled(self.wobble, seed);
+            self.step = self.pace * detune(self.wobble, seed);
         }
     }
 
@@ -523,6 +528,8 @@ pub(crate) struct Spare {
     /// The next voice plays an audio clip: it ends with the clip however short that is, where a
     /// short note of a one-shot sampler rings on.
     pub clip: bool,
+    /// A marker continuation starts immediately, past the sampler envelope delay.
+    pub continued: bool,
 }
 
 impl Spare {
@@ -539,6 +546,7 @@ impl Spare {
             sculpts,
             made: 0,
             clip: false,
+            continued: false,
         }
     }
 
@@ -598,6 +606,8 @@ struct ClipShape {
     fade_in: f64,
     left: f64,
     fade_out: f64,
+    /// How far past the clip's end the fade out reaches silence.
+    past: f64,
     /// The shape of the fade in and of the fade out.
     curves: (FadeCurve, FadeCurve),
 }
@@ -606,7 +616,7 @@ impl ClipShape {
     fn next(&mut self) -> f32 {
         // (A straight fade is the ramp itself, to the bit.)
         let ramp = |at: f64, fade: f64, curve: FadeCurve| curve.level(if fade > 0.0 { (at / fade).clamp(0.0, 1.0) } else { 1.0 });
-        let level = ramp(self.age, self.fade_in, self.curves.0).min(ramp(self.left, self.fade_out, self.curves.1));
+        let level = ramp(self.age, self.fade_in, self.curves.0).min(ramp(self.left + self.past, self.fade_out, self.curves.1));
         self.age += 1.0;
         self.left -= 1.0;
         self.gain * level as f32
@@ -631,6 +641,8 @@ pub(crate) struct Voice {
     carried: bool,
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
+    /// End at an interior marker without a release tail over the next part.
+    pub cut_at_gate: bool,
     /// The originating channel ID and key a player holds down for it; `None` for a note of the song.
     pub played: Option<crate::LiveKey>,
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
@@ -678,6 +690,34 @@ pub(crate) struct Voice {
     recorded: bool,
     /// What the note adds to its instrument's filter cutoff and resonance, as fractions of the knobs' travel.
     filter_shift: (f32, f32),
+    /// The channel's pitch as the note started, and the speed that takes the note from there to
+    /// the channel's pitch now, for an instrument that [`HeldPitch::Speeds`] up a held note.
+    started_pitch: f32,
+    retune: f32,
+}
+
+/// How a built-in instrument's held note takes a change of its channel's pitch (a pitch curve
+/// playing, or a pitch wheel being written into one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldPitch {
+    /// The note reads its pitch from the channel again ([`Voice::follow`]).
+    Reads,
+    /// The note is sped up or slowed down by the change.
+    Speeds,
+    /// The note keeps the pitch it started at: the sample players and the drums.
+    Keeps,
+}
+
+impl HeldPitch {
+    pub fn of(kind: PluginKind) -> HeldPitch {
+        match kind {
+            PluginKind::TripleOsc | PluginKind::BassLine | PluginKind::Fm | PluginKind::SuperSaw => HeldPitch::Reads,
+            PluginKind::Wavetable | PluginKind::Additive | PluginKind::Piano | PluginKind::Pluck | PluginKind::Strings | PluginKind::ToneGen => {
+                HeldPitch::Speeds
+            }
+            _ => HeldPitch::Keeps,
+        }
+    }
 }
 
 impl Voice {
@@ -793,7 +833,9 @@ impl Voice {
                 let enveloped = sculpt.as_ref().is_some_and(|sculpt| sculpt.enveloped());
                 let env = if one_shot || enveloped { None } else { adsr(sampler::ATTACK, sampler::DECAY, sampler::SUSTAIN, sampler::RELEASE) };
                 // The envelope's delay is the note's: nothing of it plays before.
-                delay += (p.get(sampler::ENV_DELAY) * sr) as usize;
+                if !spare.continued {
+                    delay += (p.get(sampler::ENV_DELAY) * sr) as usize;
+                }
                 let cut = Cut::of_sampler(p, &buf);
                 let mut head = Playhead::new(buf, cut, ratio, sr, skip_secs);
                 head.refine(p, 1.0 - soft, vel.clamp(0.0, 1.5));
@@ -903,6 +945,7 @@ impl Voice {
             pan,
             delay,
             counted: delay,
+            cut_at_gate: false,
             carried: false,
             gate,
             played: None,
@@ -928,6 +971,8 @@ impl Voice {
             sculpt,
             recorded,
             filter_shift: (0.0, 0.0),
+            started_pitch: ch.pitch,
+            retune: 1.0,
         };
         voice.follow(ch);
         Some(voice)
@@ -938,9 +983,14 @@ impl Voice {
     /// Oscillators and filters keep their state: the tone moves, nothing restarts.
     /// shortcut: the tone moves in steps of a block and only for the Triple Osc, Bass Line, FM,
     /// SuperSaw, the Wavetable's position, LFO and filter and the String Ensemble's vibrato depth (every other instrument still reads
-    /// its parameters as a note starts); ramp inside the block if a sweep is heard to step.
+    /// its parameters as a note starts); ramp inside the block if a sweep is heard to step. The
+    /// channel's pitch moves a held note of every built-in synth ([`HeldPitch`]).
     pub fn follow(&mut self, ch: &Channel) {
         const SPREAD: [f32; 7] = [-0.11, -0.063, -0.02, 0.0, 0.02, 0.063, 0.11];
+        if HeldPitch::of(ch.plugin.kind) == HeldPitch::Speeds {
+            let moved = ch.pitch - self.started_pitch;
+            self.retune = if moved.is_finite() { key_ratio(moved.clamp(-MAX_HELD_MOVE, MAX_HELD_MOVE)) } else { 1.0 };
+        }
         let heard = Heard::of(ch);
         if heard.is_some() && heard == self.heard {
             return;
@@ -1025,9 +1075,11 @@ impl Voice {
     }
 
     /// Plays as the audio clip asks: at `gain` (linear), with fades of `fades` (in, out) frames,
-    /// shaped as `curves` say, at the ends of a clip that is `age` frames in and has `left` to go.
-    pub fn shape(&mut self, gain: f32, fades: (f64, f64), curves: (FadeCurve, FadeCurve), age: f64, left: f64) {
-        self.clip = Some(ClipShape { gain, age, fade_in: fades.0, left, fade_out: fades.1, curves });
+    /// the fade out reaching silence `fades.2` frames past the clip's end, shaped as `curves` say,
+    /// at the ends of a clip that is `age` frames in and has `left` to go (each counted from the
+    /// fade `trimmed` frames beyond it).
+    pub fn shape(&mut self, gain: f32, fades: (f64, f64, f64), curves: (FadeCurve, FadeCurve), (age, left): (f64, f64), trimmed: (f64, f64)) {
+        self.clip = Some(ClipShape { gain, age: age + trimmed.0, fade_in: fades.0, left: left + trimmed.1, fade_out: fades.1, past: fades.2, curves });
     }
 
     /// Plays, from block frame `at`, what a clip `len` frames long plays of the sample, backwards:
@@ -1054,6 +1106,28 @@ impl Voice {
         }
     }
 
+    /// Resumes the sampler declick fade and envelopes after the given number of audible frames.
+    pub fn resume_sample(&mut self, frames: f64) {
+        let frames = frames.max(0.0) as usize;
+        if let Source::Sample(head) = &mut self.src {
+            head.age = frames as f32;
+        }
+        if let Some(env) = &mut self.env {
+            let mut last = f32::NAN;
+            for _ in 0..frames {
+                let level = env.next();
+                // Settled on its sustain: the rest of the frames change nothing.
+                if level == last {
+                    break;
+                }
+                last = level;
+            }
+        }
+        if let Some(sculpt) = &mut self.sculpt {
+            sculpt.skip(frames);
+        }
+    }
+
     /// An audio clip under a tempo curve: the voice plays `copy`, the clip's own audio made along
     /// the curve, from `secs` into it.
     pub fn play_copy(&mut self, copy: Arc<AudioBuffer>, secs: f64) {
@@ -1066,7 +1140,7 @@ impl Voice {
     pub fn stretch(&mut self, by: f64) {
         self.gate *= by;
         if let Some(c) = &mut self.clip {
-            for frames in [&mut c.age, &mut c.fade_in, &mut c.left, &mut c.fade_out] {
+            for frames in [&mut c.age, &mut c.fade_in, &mut c.left, &mut c.fade_out, &mut c.past] {
                 *frames *= by;
             }
         }
@@ -1297,6 +1371,9 @@ impl Voice {
         let mut level = 1.0;
         // Every voice counts its note down, so one without an envelope also knows when it is held.
         let held = self.gate > 0.0;
+        if self.cut_at_gate && !held {
+            return None;
+        }
         self.gate -= 1.0;
         if let Some(env) = &mut self.env {
             if !held {
@@ -1307,7 +1384,7 @@ impl Voice {
                 return None;
             }
         }
-        let mut ratio = if self.recorded { self.ratio } else { self.ratio * master };
+        let mut ratio = if self.recorded { self.ratio } else { self.ratio * master * self.retune };
         if let Some(sculpt) = &mut self.sculpt {
             if !held {
                 sculpt.release();
