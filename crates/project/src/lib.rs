@@ -417,6 +417,11 @@ impl Untrimmed {
         let limit = f64::from(MAX_TICK);
         Self { lead: self.lead.clamp(-limit, limit), len: self.len.clamp(0.0, limit) }
     }
+
+    /// The whole play of the part that starts `by` ticks later.
+    pub fn after(self, by: Tick) -> Self {
+        Self { lead: self.lead + f64::from(by), ..self }.clamped()
+    }
 }
 
 impl Default for AudioProps {
@@ -980,7 +985,7 @@ impl Clip {
     /// recorded performance asks that, where a take began in the middle of one.
     pub fn source_after(&self, by: Tick) -> (Tick, Option<Untrimmed>) {
         match self.audio.untrimmed.filter(|_| self.plays_backwards()) {
-            Some(whole) => (self.offset, Some(Untrimmed { lead: whole.lead + f64::from(by), ..whole }.clamped())),
+            Some(whole) => (self.offset, Some(whole.after(by))),
             None => (self.offset.saturating_add(by).min(MAX_TICK), None),
         }
     }

@@ -304,3 +304,52 @@ fn a_note_cuts_off_a_trimmed_reversed_clip_of_a_late_sampler_where_it_starts() {
     assert!(furthest(&alone[..note], &cut[..note]) < 1e-3, "it plays until the note");
     assert!(cut[note + RATE / 10..note + RATE / 5].iter().all(|x| x.abs() < 1e-3), "and no longer");
 }
+
+#[test]
+fn a_reversed_clip_plays_at_the_pitch_of_a_wheel_being_written() {
+    let heard = |reversed: bool, wheel: bool| {
+        let (mut project, bank) = song(rising(), AudioProps { reversed, ..AudioProps::default() });
+        let p = Arc::make_mut(&mut project);
+        (p.clips[0].start, p.clips[0].len) = (PPQ, PPQ * 2);
+        place_pitches(p, &[(0, 0.0)], (0, PPQ * 4));
+        let mut r = Renderer::new(project.clone(), bank, RATE as f32);
+        r.mode = PlayMode::Song;
+        if wheel {
+            let ch = project.channels.len() - 1;
+            r.bend(ch, 1.0);
+            r.bend_written(ch, true);
+        }
+        r.play();
+        let mut out = vec![0.0f32; 2 * 3 * RATE];
+        out.chunks_mut(2 * 128).for_each(|block| r.render(block));
+        out
+    };
+    for reversed in [false, true] {
+        let off = furthest(&heard(reversed, false), &heard(reversed, true));
+        assert!(off > 0.01, "reversed: {reversed}, the wheel is not heard: {off}");
+    }
+}
+
+#[test]
+fn a_reversed_clip_of_a_late_sampler_fades_in_the_same_when_playback_starts_inside_it() {
+    let own = AudioProps { reversed: true, fade_in: PPQ * 2, ..AudioProps::default() };
+    // All of the delay is the clip's own; then half of it went by before a trimmed clip's start; then all.
+    for lead in [0.0, f64::from(PPQ) / 4.0, f64::from(PPQ)] {
+        let untrimmed = (lead > 0.0).then_some(Untrimmed { lead, len: f64::from(PPQ * 4) });
+        let (mut project, bank) = song(vec![0.5; 8 * RATE], AudioProps { untrimmed, ..own });
+        let p = Arc::make_mut(&mut project);
+        (p.clips[0].start, p.clips[0].len) = (0, PPQ * 3);
+        p.channels.last_mut().unwrap().plugin.set(sampler::ENV_DELAY, 0.5);
+        let whole = heard_from(&project, &bank, 0);
+        let starts = whole.chunks(2).position(|x| x[0].abs() > 1e-4).unwrap_or_default();
+        // Its fade starts with the clip, or with what is left of the delay there.
+        let waits = (0.5 - lead / f64::from(PPQ)).max(0.0) * RATE as f64;
+        assert!((starts as f64 - waits).abs() < 50.0 && whole[2 * starts].abs() < 0.01, "lead {lead}: from {starts}, not {waits}");
+        for from in [PPQ / 4, PPQ] {
+            let later = heard_from(&project, &bank, from);
+            let at = |i: usize| 2 * (i + (from as usize * RATE / PPQ as usize));
+            let off = (RATE / 4..RATE / 2).map(|i| (later[2 * i] - whole[at(i)]).abs()).fold(0.0, f32::max);
+            assert!(off < 0.002, "lead {lead}, from {from}: {off}");
+        }
+    }
+}

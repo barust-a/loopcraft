@@ -126,13 +126,16 @@ pub(crate) struct Live {
 }
 
 /// Writes channel `at` of `stored` into its copy `then` as a clip that starts at song position
-/// `pos` plays it ([`crate::channel_at`]). What a controller drives (`driven`) stays as it is `now`:
-/// where that was then is not known. This allocates nothing.
-pub(crate) fn channel_then(then: &mut Project, stored: &Project, (now, driven): (&[Channel], &[Option<f32>]), at: usize, pos: f64) {
+/// `pos` plays it ([`crate::channel_at`]). What a controller drives (`driven`), and the pitch while
+/// its `wheel` is written, stays as it is `now`: where that was then is not known. This allocates nothing.
+pub(crate) fn channel_then(then: &mut Project, stored: &Project, (now, driven, wheel): (&[Channel], &[Option<f32>], bool), at: usize, pos: f64) {
     let (Some(channel), Some(stored_channel)) = (then.channels.get_mut(at), stored.channels.get(at)) else { return };
     restore_channel(channel, stored_channel);
     automation_before(stored, pos).for_each(|(target, value)| then.apply_automation(target, value));
     let (Some(channel), Some(now)) = (then.channels.get_mut(at), now.get(at)) else { return };
+    if wheel {
+        channel.pitch = now.pitch;
+    }
     for ((.., target), _) in controllers(stored).zip(driven).filter(|(_, value)| value.is_some()) {
         match *target {
             Target::ChannelPitch { channel: id } if id == now.id => channel.pitch = now.pitch,

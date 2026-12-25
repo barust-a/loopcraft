@@ -2151,7 +2151,8 @@ impl Renderer {
                     let mut then = self.then.take();
                     let set = match (&mut then, &whole) {
                         (Some(then), Some(whole)) if !self.performing() => {
-                            realtime::channel_then(then, project, (channels, &self.driven), ch, whole.start);
+                            let wheel = self.written.get(ch).copied().unwrap_or(false);
+                            realtime::channel_then(then, project, (channels, &self.driven, wheel), ch, whole.start);
                             &then.channels
                         }
                         _ => channels,
@@ -2207,8 +2208,12 @@ impl Renderer {
                                 (f64::from(own) / tps, 0.0, 0.0)
                             }
                         };
-                        let ((fade_in, cut_in, lag_in), (fade_out, cut_out, lag_out)) =
+                        let ((fade_in, mut cut_in, lag_in), (fade_out, cut_out, lag_out)) =
                             (fade(props.fade_in, slice.fade_in), fade(props.fade_out, slice.fade_out));
+                        // A trimmed clip's own fade in starts at its edge, though its delay went by before that.
+                        if let Some(whole) = whole.as_ref().filter(|_| !slice.fade_in.inherited(props.fade_in)) {
+                            cut_in = (whole.played - (from - start) / tps).floor().clamp(0.0, played_delay);
+                        }
                         v.cut_at_gate = slice.after > 0;
                         let fades = (fade_in, fade_out, f64::from(props.fade_out_past) / tps);
                         let gain = db_to_gain(props.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1));

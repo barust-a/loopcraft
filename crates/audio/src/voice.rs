@@ -1091,6 +1091,7 @@ impl Voice {
         self.counted = self.delay;
         self.gate += waited;
         if let Some(clip) = &mut self.clip {
+            clip.age -= waited;
             clip.left += waited;
         }
         if let Source::Sample(head) = &mut self.src {
