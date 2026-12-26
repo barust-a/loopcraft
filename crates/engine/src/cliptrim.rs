@@ -107,6 +107,7 @@ impl Session {
             lowest,
             shift,
             sample,
+            ceiling: sample,
             looped,
             rate,
             ticks_per_sec: tempo * f64::from(PPQ) / 60.0,
@@ -114,6 +115,10 @@ impl Session {
             channel,
         };
         play.top = self.position(&play, clip.start).clamp(from, sample.max(from));
+        // One that starts below its loop runs away from it, and must not grow into it.
+        if let Some(looped) = play.looped.take_if(|looped| play.top <= looped.start + HAIR) {
+            play.ceiling = looped.start - HAIR;
+        }
         Some(play)
     }
 
@@ -154,7 +159,7 @@ impl Session {
             Some(looped) if looped.bounces || plugin.get(sampler::CROSSFADE) > 0.0 => play.top,
             // From its loop's end on it would go round.
             Some(looped) => play.top.max(looped.end - 1.0),
-            None => play.sample,
+            None => play.ceiling,
         };
         first_tick(0, clip.start, |tick| self.position(play, tick) <= highest + HAIR)
     }
@@ -246,6 +251,9 @@ struct Backwards {
     shift: f64,
     /// The length of the whole sample.
     sample: f64,
+    /// How far up it can start and still play what follows the same.
+    ceiling: f64,
+    /// The loop it comes to.
     looped: Option<Loop>,
     /// The ticks of sample that a tick of that tempo plays.
     rate: f64,
@@ -611,6 +619,22 @@ mod tests {
             s.edit().clips[0] = long.clone();
             let cut = s.trim_start(&long, 5 * BEAT / 4, 1);
             assert_keeps(&mut s, cut, 1.25..1.4, &format!("{params:?}, longer"));
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_that_starts_below_its_loop_grows_no_further_than_that() {
+        // It plays the first ticks of three beats of sample: up to half a beat below the loop, or right
+        // up to it (where the loop's start, a rounded fraction of the sample, may come out just below).
+        for (mode, len, loop_start) in [(1.0, BEAT, 144), (2.0, BEAT, 144), (1.0, 69, 69), (2.0, 91, 91)] {
+            let what = format!("loop mode {mode} from {loop_start}, {len} ticks");
+            let mut s = later_clip(len, &[(sampler::LOOP, mode), (sampler::LOOP_START, loop_start as f32 / 288.0), (sampler::LOOP_END, 0.9)]);
+            let grown = s.trim_start(&s.project.clips[0], 0, 1);
+            assert_eq!((grown.start, grown.end()), (BEAT + len - loop_start, BEAT + len), "{what}");
+            let ends = 1.0 + f64::from(len) / f64::from(BEAT);
+            assert_keeps(&mut s, grown.clone(), 1.0..ends, &format!("{what}, grown"));
+            let cut = s.trim_start(&grown, 5 * BEAT / 4, 1);
+            assert_keeps(&mut s, cut, 1.25..ends, &format!("{what}, cut"));
         }
     }
 

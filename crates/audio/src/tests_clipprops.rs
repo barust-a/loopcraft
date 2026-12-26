@@ -353,3 +353,85 @@ fn a_reversed_clip_of_a_late_sampler_fades_in_the_same_when_playback_starts_insi
         }
     }
 }
+
+/// Has the tempo of the song jump at each of the `steps` (tick, BPM).
+fn place_tempos(p: &mut Project, steps: &[(u32, f32)]) {
+    let scale = p.automation_scale(&Target::Tempo).unwrap();
+    let point = |&(tick, bpm): &(u32, f32)| AutoPoint { tick, value: scale.level(bpm), mode: CurveMode::Hold, ..AutoPoint::default() };
+    p.automation.push(AutomationClip { points: steps.iter().map(point).collect(), target: Target::Tempo, ..AutomationClip::default() });
+    let (index, clip) = (p.automation.len() - 1, p.clips[0].clone());
+    p.clips.push(Clip { track: 2, start: 0, len: PPQ * 5, source: ClipSource::Automation { index }, audio: AudioProps::default(), ..clip });
+}
+
+/// The level of the song at each of its first five beats' ticks from `from` on, played from there.
+fn levels_from(project: &Arc<Project>, bank: &Arc<SampleBank>, from: u32) -> Vec<f32> {
+    let mut r = Renderer::new(project.clone(), bank.clone(), RATE as f32);
+    r.mode = PlayMode::Song;
+    r.seek(f64::from(from));
+    r.play();
+    let tempos = r.tempos.clone();
+    let frame = |tick: u32| ((tempos.secs(project, f64::from(tick)) - tempos.secs(project, f64::from(from))) * RATE as f64).ceil() as usize;
+    let mut out = vec![0.0f32; 2 * (frame(PPQ * 5) + 1)];
+    out.chunks_mut(2 * 128).for_each(|block| r.render(block));
+    (from..PPQ * 5).map(|tick| out[2 * frame(tick)]).collect()
+}
+
+#[test]
+fn the_fades_of_a_late_sampler_stay_where_they_were_across_a_tempo_change() {
+    const END: u32 = PPQ * 3;
+    // The tempo changes once the sampler has waited, while it does, both, and past the cut; or never.
+    let tempos: [&[(u32, f32)]; 5] =
+        [&[(0, 60.0), (96, 120.0)], &[(0, 50.0), (24, 140.0)], &[(0, 60.0), (20, 150.0), (150, 70.0)], &[(0, 90.0), (230, 45.0)], &[(0, 60.0)]];
+    for (steps, (fade_in, fade_out)) in tempos.into_iter().flat_map(|steps| [(0, 192), (192, 0), (120, 120)].map(|fades| (steps, fades))) {
+        let (mut project, bank) = song(vec![0.5; 20 * RATE], AudioProps { reversed: true, fade_in, fade_out, ..AudioProps::default() });
+        let p = Arc::make_mut(&mut project);
+        p.clips[0].len = END;
+        p.channels.last_mut().unwrap().plugin.set(sampler::ENV_DELAY, 0.5);
+        place_tempos(p, steps);
+        let whole = levels_from(&project, &bank, 0);
+        for lead in [0, 30, 96, 192] {
+            let mut trimmed = project.clone();
+            let clip = &mut Arc::make_mut(&mut trimmed).clips[0];
+            (clip.start, clip.len) = (lead, END - lead);
+            clip.audio.untrimmed = (lead > 0).then_some(Untrimmed { lead: f64::from(lead), len: f64::from(END) });
+            let own = levels_from(&trimmed, &bank, 0);
+            // Compares what plays from tick `from` on, but for the attack, until the clip ends, and when that dies away.
+            let assert_same = |what: &str, played: &[f32], want: &[f32], from: u32| {
+                let sounds = played.iter().position(|x| x.abs() > 1e-3).unwrap() + 4;
+                let kept = sounds..(END - from) as usize;
+                let off = furthest(&played[kept.clone()], &want[kept]);
+                assert!(off < 0.003, "{steps:?}, fades {fade_in} and {fade_out}, trimmed by {lead}, {what}: {off}");
+                let last = |levels: &[f32]| levels.iter().rposition(|x| x.abs() > 1e-3).unwrap();
+                assert!(
+                    last(played).abs_diff(last(want)) <= 1,
+                    "{steps:?}, trimmed by {lead}, {what}: it ends after {} ticks, not {}",
+                    last(played),
+                    last(want)
+                );
+            };
+            // Its fade in starts with it: only its fade out is that of the whole clip.
+            if fade_in == 0 {
+                assert_same("as the whole clip", &own[lead as usize..], &whole[lead as usize..], lead);
+            }
+            for from in [lead + 10, lead + 60, 250] {
+                assert_same(&format!("played from {from}"), &levels_from(&trimmed, &bank, from), &own[from as usize..], from);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_trimmed_part_of_a_late_sampler_stops_where_the_next_part_starts() {
+    // Cut at a marker at its end, and trimmed past the delay and a tempo change.
+    let marker_slice = Some(loopcraft_project::MarkerSlice { after: PPQ, ..Default::default() });
+    let untrimmed = Some(Untrimmed { lead: f64::from(PPQ * 2), len: f64::from(PPQ * 3) });
+    let (mut project, bank) = song(vec![0.5; 20 * RATE], AudioProps { reversed: true, marker_slice, untrimmed, ..AudioProps::default() });
+    let p = Arc::make_mut(&mut project);
+    (p.clips[0].start, p.clips[0].len) = (PPQ * 2, PPQ);
+    p.channels.last_mut().unwrap().plugin.set(sampler::ENV_DELAY, 0.5);
+    place_tempos(p, &[(0, 60.0), (PPQ, 120.0)]);
+    for from in [0, PPQ * 5 / 2] {
+        let last = levels_from(&project, &bank, from).iter().rposition(|x| x.abs() > 1e-3).unwrap() as u32 + from;
+        assert!(last.abs_diff(PPQ * 3) <= 2, "played from {from}, it stops at tick {last}");
+    }
+}

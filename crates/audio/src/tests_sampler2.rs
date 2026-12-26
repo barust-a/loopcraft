@@ -487,7 +487,7 @@ fn a_voice_turned_around_far_into_a_tiny_ping_pong_loop_plays_what_the_whole_doe
         let shot = Shot { key, ..Shot::looped(sample.clone(), &around) };
         let from = |played: usize| {
             let mut voice = shot.voice();
-            voice.reverse(0, played as f64, LEN as f64);
+            voice.reverse(0, (played as f64, 0.0), LEN as f64);
             std::iter::from_fn(move || voice.next()).take(LEN - played).map(|(l, _)| l).collect::<Vec<f32>>()
         };
         let whole = from(0);

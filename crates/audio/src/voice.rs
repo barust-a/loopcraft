@@ -1087,16 +1087,17 @@ impl Voice {
     }
 
     /// Plays, from block frame `at`, what a clip `len` frames long plays of the sample, backwards:
-    /// the mirror image of the clip played forwards, from `played` frames into it.
-    pub fn reverse(&mut self, at: usize, played: f64, len: f64) {
-        // The sampler's delay has gone by as far as the clip has, and still puts off its end.
+    /// the mirror image of the clip played forwards, from `played` frames into it. What went by of the
+    /// sampler's delay by then still puts off the clip's end and its fades, by `late` frames of this tempo.
+    pub fn reverse(&mut self, at: usize, (played, late): (f64, f64), len: f64) {
         let waited = (self.delay.saturating_sub(at) as f64).min(played.floor());
         self.delay -= waited as usize;
         self.counted = self.delay;
-        self.gate += waited;
+        // (One that stops where the next part starts does so whatever it waited.)
+        self.gate += if self.cut_at_gate { waited } else { late };
         if let Some(clip) = &mut self.clip {
-            clip.age -= waited;
-            clip.left += waited;
+            clip.age -= late;
+            clip.left += late;
         }
         if let Source::Sample(head) = &mut self.src {
             head.flip(played - waited, len, f64::from(self.ratio));
