@@ -168,8 +168,8 @@ impl Rig {
             let unasked = self.unasked_frames();
             idle = if reply.is_some() && unasked > 0 { idle + 1 } else { 0 };
             if idle == IDLE_FRAMES {
-                // The last frame always runs, at the time it would have.
-                let skipped = unasked.min(left.saturating_sub(1));
+                // The clock goes on to the request's end; the app sees that time at its next frame.
+                let skipped = unasked.min(left);
                 self.clock += f64::from(self.step) * skipped as f64;
                 left -= skipped;
                 idle = 0;
@@ -369,7 +369,8 @@ mod tests {
     /// next request if it ends there.
     #[test]
     fn a_request_runs_the_frame_a_wait_ends_on_and_the_one_after() {
-        const ASKS: [&[&[u64]]; 6] = [&[&[80]], &[&[500]], &[&[200], &[80]], &[&[0, 80], &[0, 80], &[80]], &[&[80, 200]], &[&[0, 100]]];
+        // 368 ms end on the request's last frame, 384 ms on the first frame of the next.
+        const ASKS: [&[&[u64]]; 8] = [&[&[80]], &[&[368]], &[&[384]], &[&[500]], &[&[200], &[80]], &[&[0, 80], &[0, 80], &[80]], &[&[80, 200]], &[&[0, 100]]];
         for asks in ASKS {
             let (frames, ends) = frames_and_ends(asks);
             assert_eq!(ends.len(), asks.concat().len(), "{asks:?}: every wait was asked for");
