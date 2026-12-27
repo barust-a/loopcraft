@@ -1245,9 +1245,46 @@ fn chaos(rig: &mut Rig, dice: &mut Dice, presses: usize) {
 
 #[test]
 fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
-    let (mut rig, dir) = start("journey18", |_| {});
+    let_loose_in_the_new_windows("journey18", 0x5EED_2468_ACE0_0002, |_| {});
+}
+
+#[test]
+fn journey_18_a_hostile_user_in_the_new_windows_in_high_contrast_at_twice_the_scale() {
+    let_loose_in_the_new_windows("journey18-high-contrast", 0x5EED_2468_ACE0_0003, high_contrast_at_twice_the_scale);
+}
+
+/// The interface in high contrast at twice its scale, in a 1920×1080 window (which leaves 960×540 points): checks that
+/// the scale reaches the screen.
+fn high_contrast_at_twice_the_scale(rig: &mut Rig) {
+    resize(rig, 1920.0, 1080.0);
+    menu(rig, "options", "options.general");
+    let plain = rig.rect("settings.general.scale");
+    // The interface is drawn at 2 pixels per point: the screen holds half the points, so a control of the same size in
+    // points takes twice its share of the screen's width.
+    let share_before = plain.width() / rig.h.ctx.content_rect().width();
+    rig.click("settings.general.highContrast");
+    rig.click("settings.general.scale");
+    rig.click("settings.general.scale.7");
+    // The preferences the clicks wrote are what the root env is built from each frame, and
+    // the interface is drawn at their scale.
+    // PLAN: the sheet reads `prefs::with`, which is crate-private to the engine; `prefs::stored` reads the same store.
+    let prefs = loopcraft_engine::prefs::stored();
+    let scaled = rig.rect("settings.general.scale");
+    assert!(prefs.high_contrast == Some(true) && prefs.ui_scale == Some(2.0), "{}", rig.app().status);
+    let share_after = scaled.width() / rig.h.ctx.content_rect().width();
+    assert!(
+        share_after > share_before * 1.5,
+        "the scale reaches the screen: {plain:?} then {scaled:?}, {share_before} then {share_after} of the screen's width"
+    );
+    rig.key("Escape");
+}
+
+/// A hostile user, first the pointer and then the keys, in each of the newer windows once `set_up` is done:
+/// nothing breaks, and undo goes all the way back.
+fn let_loose_in_the_new_windows(folder: &str, seed: u64, set_up: impl FnOnce(&mut Rig)) {
+    let (mut rig, dir) = start(folder, |_| {});
     let original = project(&rig);
-    let mut dice = Dice(0x5EED_2468_ACE0_0002);
+    let mut dice = Dice(seed);
     // What the rounds need on disk: a sound and a MIDI file of a beat.
     let (wav, mid) = (dir.join("sounds").join("tone.wav"), dir.join("beat.mid"));
     write_tone(&wav, 1.0);
@@ -1346,62 +1383,37 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
         ),
     ];
     let (mut hit, mut edits) = (0, 0);
-    // Twice round: as the app starts, then in high contrast at twice the interface scale (in a 1920×1080 window, which leaves 960×540 points).
-    for pass in ["plain", "high contrast at 200%"] {
-        if pass != "plain" {
-            resize(&mut rig, 1920.0, 1080.0);
-            menu(&mut rig, "options", "options.general");
-            let plain = rig.rect("settings.general.scale");
-            // The interface is drawn at 2 pixels per point: the screen holds half the points, so a control of the same size in
-            // points takes twice its share of the screen's width.
-            let share_before = plain.width() / rig.h.ctx.content_rect().width();
-            rig.click("settings.general.highContrast");
-            rig.click("settings.general.scale");
-            rig.click("settings.general.scale.7");
-            // The preferences the clicks wrote are what the root env is built from each frame, and
-            // the interface is drawn at their scale.
-            // PLAN: the sheet reads `prefs::with`, which is crate-private to the engine; `prefs::stored` reads the same store.
-            let prefs = loopcraft_engine::prefs::stored();
-            let scaled = rig.rect("settings.general.scale");
-            assert!(prefs.high_contrast == Some(true) && prefs.ui_scale == Some(2.0), "{}", rig.app().status);
-            let share_after = scaled.width() / rig.h.ctx.content_rect().width();
-            assert!(
-                share_after > share_before * 1.5,
-                "the scale reaches the screen: {plain:?} then {scaled:?}, {share_before} then {share_after} of the screen's width"
-            );
-            rig.key("Escape");
-        }
-        for (name, open, prefixes) in &rounds {
-            chord(&mut rig, "ctrl+shift", "H");
-            open(&mut rig);
-            let found = hammer(&mut rig, &mut dice, prefixes, &spared);
-            assert!(found > 0, "{pass}, {name}: nothing to click");
-            hit += found;
-            chaos(&mut rig, &mut dice, 30);
+    set_up(&mut rig);
+    for (name, open, prefixes) in &rounds {
+        chord(&mut rig, "ctrl+shift", "H");
+        open(&mut rig);
+        let found = hammer(&mut rig, &mut dice, prefixes, &spared);
+        assert!(found > 0, "{name}: nothing to click");
+        hit += found;
+        chaos(&mut rig, &mut dice, 30);
 
-            // Whatever is up is closed; the app still draws, says what state it is in, and sounds sane.
-            for _ in 0..4 {
-                jab(&mut rig, "ui.key", json!({"key": "Escape"}), 2);
-            }
-            finish_jobs(&mut rig);
-            assert!(rig.has("transport.play"), "{pass}, {name}: the app keeps drawing");
-            let state = inspect(&mut rig);
-            assert!(state["project"]["channels"].is_array() && !state.to_string().is_empty(), "{pass}, {name}: inspect serialises");
-            listen(&mut rig, 0.1);
-
-            // Undo, all the way: the project is the one the session began with.
-            let steps = rig.app().session.history().0.len();
-            assert!(steps < 200, "{pass}, {name}: {steps} undo steps");
-            edits += steps;
-            for _ in 0..steps {
-                chord(&mut rig, "ctrl", "Z");
-            }
-            let left = rig.app().session.history().0;
-            assert!(left.is_empty(), "{pass}, {name}: Ctrl+Z does not get past {:?} ({})", left.last(), rig.app().status);
-            assert!(project(&rig) == original, "{pass}, {name}: undoing {steps} steps is not the project it began with");
+        // Whatever is up is closed; the app still draws, says what state it is in, and sounds sane.
+        for _ in 0..4 {
+            jab(&mut rig, "ui.key", json!({"key": "Escape"}), 2);
         }
+        finish_jobs(&mut rig);
+        assert!(rig.has("transport.play"), "{name}: the app keeps drawing");
+        let state = inspect(&mut rig);
+        assert!(state["project"]["channels"].is_array() && !state.to_string().is_empty(), "{name}: inspect serialises");
+        listen(&mut rig, 0.1);
+
+        // Undo, all the way: the project is the one the session began with.
+        let steps = rig.app().session.history().0.len();
+        assert!(steps < 200, "{name}: {steps} undo steps");
+        edits += steps;
+        for _ in 0..steps {
+            chord(&mut rig, "ctrl", "Z");
+        }
+        let left = rig.app().session.history().0;
+        assert!(left.is_empty(), "{name}: Ctrl+Z does not get past {:?} ({})", left.last(), rig.app().status);
+        assert!(project(&rig) == original, "{name}: undoing {steps} steps is not the project it began with");
     }
-    assert!(hit > 200 && edits > 50, "{hit} controls were found and {edits} edits made: too few to mean anything");
+    assert!(hit > 150 && edits > 50, "{hit} controls were found and {edits} edits made: too few to mean anything");
     let _ = std::fs::remove_dir_all(dir);
 }
 

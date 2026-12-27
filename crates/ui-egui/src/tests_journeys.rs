@@ -1412,32 +1412,58 @@ pub(super) fn hammer(rig: &mut Rig, dice: &mut Dice, prefixes: &[&str], spared: 
     targets.len()
 }
 
+/// What is opened before a round (keys and clicks, as a user would), and the controls it is let loose on.
+type Round = (&'static str, Vec<Value>, &'static [&'static str]);
+
+fn held(modifier: &str, key: &str) -> Value {
+    json!({"key": key, modifier: true})
+}
+
+fn clicked(id: &str) -> Value {
+    json!({"id": id})
+}
+
 #[test]
 fn journey_8_a_hostile_user_breaks_nothing_and_undo_goes_all_the_way_back() {
-    let (mut rig, dir) = start("journey8", |_| {});
+    let_loose(
+        "journey8",
+        0x5EED_1234_ABCD_0001,
+        vec![
+            ("toolbar", vec![], &["transport.", "master.", "view.", "snap", "pattern.", "edit.", "options.metronome"]),
+            ("channel rack", vec![], &["rack."]),
+            ("mixer", vec![], &["mixer."]),
+            ("playlist", vec![], &["playlist.", "panel.", "dock."]),
+            ("piano roll", vec![json!({"key": "F7"})], &["piano."]),
+            ("browser", vec![held("alt", "F8")], &["browser."]),
+        ],
+    );
+}
+
+#[test]
+fn journey_8_a_hostile_user_in_the_windows_and_dialogs_breaks_nothing_either() {
+    let_loose(
+        "journey8-windows",
+        0x5EED_1234_ABCD_0002,
+        vec![
+            ("plugin picker", vec![json!({"key": "F8"})], &["picker."]),
+            ("export", vec![held("ctrl", "R")], &["export."]),
+            ("instrument window", vec![clicked("rack.0.name")], &["plugin."]),
+            ("settings", vec![clicked("menu.options"), clicked("menu.options.audio")], &["settings."]),
+            ("file settings", vec![clicked("menu.options"), clicked("menu.options.files")], &["files."]),
+            ("touch controller", vec![clicked("menu.view"), clicked("menu.view.touchController")], &["touch."]),
+            ("riff machine", vec![clicked("menu.tools"), clicked("menu.tools.riffMachine")], &["riff."]),
+            ("chord progression", vec![clicked("menu.tools"), clicked("menu.tools.chordProgression")], &["chords."]),
+            ("quantise dialog", vec![json!({"key": "F7"}), clicked("piano.tools"), clicked("piano.menu.dialog.quantize")], &["piano.dialog."]),
+            ("about", vec![clicked("menu.help"), clicked("menu.help.about")], &["about."]),
+        ],
+    );
+}
+
+/// A hostile user with the pointer, a round at a time: nothing breaks, and undo goes all the way back.
+fn let_loose(folder: &str, seed: u64, rounds: Vec<Round>) {
+    let (mut rig, dir) = start(folder, |_| {});
     let original = project(&rig);
-    let mut dice = Dice(0x5EED_1234_ABCD_0001);
-    // What is opened before each round (keys and clicks, as a user would), and the controls it is let loose on.
-    let key = |held: &'static str, key: &'static str| json!({"key": key, held: true});
-    let click = |id: &'static str| json!({"id": id});
-    let rounds: [(&str, Vec<Value>, &[&str]); 16] = [
-        ("toolbar", vec![], &["transport.", "master.", "view.", "snap", "pattern.", "edit.", "options.metronome"]),
-        ("channel rack", vec![], &["rack."]),
-        ("mixer", vec![], &["mixer."]),
-        ("playlist", vec![], &["playlist.", "panel.", "dock."]),
-        ("piano roll", vec![json!({"key": "F7"})], &["piano."]),
-        ("browser", vec![key("alt", "F8")], &["browser."]),
-        ("plugin picker", vec![json!({"key": "F8"})], &["picker."]),
-        ("export", vec![key("ctrl", "R")], &["export."]),
-        ("instrument window", vec![click("rack.0.name")], &["plugin."]),
-        ("settings", vec![click("menu.options"), click("menu.options.audio")], &["settings."]),
-        ("file settings", vec![click("menu.options"), click("menu.options.files")], &["files."]),
-        ("touch controller", vec![click("menu.view"), click("menu.view.touchController")], &["touch."]),
-        ("riff machine", vec![click("menu.tools"), click("menu.tools.riffMachine")], &["riff."]),
-        ("chord progression", vec![click("menu.tools"), click("menu.tools.chordProgression")], &["chords."]),
-        ("quantise dialog", vec![json!({"key": "F7"}), click("piano.tools"), click("piano.menu.dialog.quantize")], &["piano.dialog."]),
-        ("about", vec![click("menu.help"), click("menu.help.about")], &["about."]),
-    ];
+    let mut dice = Dice(seed);
     let (mut hit, mut edits) = (0, 0);
     for (name, open, prefixes) in rounds {
         // The desk as it starts out, with nothing holding the keyboard (a text field the last round
@@ -1477,6 +1503,6 @@ fn journey_8_a_hostile_user_breaks_nothing_and_undo_goes_all_the_way_back() {
         assert!(left.is_empty(), "{name}: Ctrl+Z does not get past {:?} ({})", left.last(), rig.app().status);
         assert!(project(&rig) == original, "{name}: undoing {steps} steps is not the project it began with");
     }
-    assert!(hit > 200 && edits > 100, "{hit} controls were found and {edits} edits made: too few to mean anything");
+    assert!(hit > 120 && edits > 50, "{hit} controls were found and {edits} edits made: too few to mean anything");
     let _ = std::fs::remove_dir_all(dir);
 }
