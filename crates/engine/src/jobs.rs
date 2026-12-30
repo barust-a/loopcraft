@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use craft_mcp::roots::Roots;
 use loopcraft_audio::hosted::Place;
 use loopcraft_audio::{Offline, PlayMode, SampleBank};
 use loopcraft_dsp::AudioBuffer;
@@ -207,6 +208,9 @@ pub struct RenderJob {
     parts: VecDeque<Part>,
     /// The folder the parts of a split export go into.
     folder: Option<String>,
+    /// The frames of the part rendered last at which song playback reached a playlist marker: the
+    /// cue points of its WAV file ([`RenderOptions::markers`]).
+    cues: Vec<usize>,
     made_folder: bool,
     /// Mixer recordings stage every file, retaining audio only for requested placement.
     recording_options: Option<RecordingOptions>,
@@ -244,6 +248,19 @@ fn staging_file(file: &str) -> std::io::Result<(std::fs::File, String)> {
     }
 }
 
+/// Writes `bytes` beside `file` and renames them over that name, as a job does: a link there is
+/// replaced, not written through.
+pub(crate) fn replace_name(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (mut staged, temp) = staging_file(&file.to_string_lossy())?;
+    let written = staged.write_all(bytes);
+    drop(staged);
+    let renamed = written.and_then(|()| std::fs::rename(&temp, file));
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    renamed
+}
+
 impl RenderJob {
     /// A job that writes each of `parts` as `write` says (into `folder`, when they are the files of a split export).
     pub(crate) fn export(source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Self {
@@ -268,6 +285,7 @@ impl RenderJob {
             write,
             parts: parts.into(),
             folder,
+            cues: Vec::new(),
             made_folder: false,
             recording_options: None,
             rendering: None,
@@ -291,8 +309,31 @@ impl RenderJob {
         let mut project = project.clone();
         // Mute and solo so that only the stem's channels sound: effects and levels are as heard.
         if let Some(sounding) = &part.solo {
+            // The channels the stem's channels play through their layers (none the user muted, as in
+            // playback) sound too, but only for them: their own notes and clips are in their own files.
+            let mut layered = Vec::new();
+            let mut pending = sounding.clone();
+            while let Some(i) = pending.pop() {
+                for id in project.channels.get(i).map_or(&[][..], |c| &c.settings.layer[..]) {
+                    if let Some(child) = project.channels.iter().position(|c| c.id == *id && !c.muted)
+                        && !sounding.contains(&child)
+                        && !layered.contains(&child)
+                    {
+                        layered.push(child);
+                        pending.push(child);
+                    }
+                }
+            }
             for (i, channel) in project.channels.iter_mut().enumerate() {
-                (channel.muted, channel.solo) = (!sounding.contains(&i), false);
+                (channel.muted, channel.solo) = (!sounding.contains(&i) && !layered.contains(&i), false);
+            }
+            let ids: Vec<u32> = layered.iter().filter_map(|i| project.channels.get(*i)).map(|c| c.id).collect();
+            // Muted, not removed: a pattern's length counts its muted notes, so the stem is as long as the mix.
+            for (_, notes) in project.patterns.iter_mut().flat_map(|p| &mut p.notes).filter(|(id, _)| ids.contains(id)) {
+                notes.iter_mut().for_each(|n| n.muted = true);
+            }
+            for clip in project.clips.iter_mut().filter(|c| matches!(c.source, ClipSource::Audio { channel } if ids.contains(&channel))) {
+                clip.muted = true;
             }
         }
         // Only the lane's clips sound; automation clips on every lane go on moving what they move.
@@ -308,11 +349,15 @@ impl RenderJob {
             master.effects.clear();
         }
         let (project, bank) = (Arc::new(project), bank.clone());
-        match (*span, part.insert) {
+        let mut render = match (*span, part.insert) {
             (Some(span), Some(insert)) => Offline::span_output(project, bank, *sample_rate, *mode, span, *tail, insert),
             (Some(span), None) => Offline::span(project, bank, *sample_rate, *mode, span, *tail),
             (None, _) => Offline::whole(project, bank, *sample_rate, *mode, *tail),
+        };
+        if *mode == PlayMode::Song && self.write.is_some_and(|o| o.markers && o.format == Format::Wav) {
+            render.keep_cues();
         }
+        render
     }
 
     /// The folder of a split export is there from the first file on, and when nothing sounded too.
@@ -336,7 +381,7 @@ impl RenderJob {
                 }
                 bytes
             } else {
-                o.encode(audio)?
+                o.encode(audio, &self.cues)?
             };
             let (mut staged, temp) = staging_file(&file).map_err(io(&file))?;
             self.temps.push((temp, file.clone()));
@@ -368,6 +413,7 @@ impl RenderJob {
         }
         let Some((render, file)) = self.rendering.take() else { return Ok(None) };
         self.count.1 += 1;
+        let cues = render.cues();
         for (place, why) in render.unloaded() {
             if !self.unloaded.iter().any(|(was, _)| *was == place) {
                 self.unloaded.push((place, why.to_string()));
@@ -381,6 +427,8 @@ impl RenderJob {
         // A stem is heard when its stereo render is: the one side a file keeps may be silent.
         let heard = audio.peak();
         let audio = o.shape(audio, body);
+        // A marker where the file has ended (the end of a range cut there) has no place in it.
+        self.cues = cues.into_iter().filter(|frame| *frame < audio.frames()).collect();
         let (frames, peak) = (audio.frames(), audio.peak());
         let quiet = |peak: f32| peak == 0.0 || (o.split != Split::Lanes && peak < 1e-5);
         if self.recording_options.is_some() && quiet(peak) {
@@ -403,6 +451,17 @@ impl RenderJob {
             self.out.recordings = Some(recordings);
         } else {
             self.make_folder()?;
+            // A folder in place of a stem doesn't stop us staging beside it. Check the whole
+            // set before replacing an earlier stem. Like rename, look at the name itself.
+            if self.temps.len() > 1 {
+                for (_, file) in &self.temps {
+                    match std::fs::symlink_metadata(file) {
+                        Ok(meta) if meta.is_dir() => return Err(Error::Io(format!("{file}: a folder is in the way of this stem"))),
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(file)(e)),
+                        _ => {}
+                    }
+                }
+            }
             // Nothing is renamed that would leave a half-made set behind on a cancel: this is the last step.
             while let Some((temp, file)) = self.temps.first() {
                 std::fs::rename(temp, file).map_err(io(file))?;
@@ -491,6 +550,8 @@ struct Running {
     label: String,
     /// The command that places what the job rendered, and its parameters.
     then: Option<(&'static str, Value)>,
+    /// The read roots the job was started under: they hold for that command too.
+    read_roots: Option<Roots>,
     shared: Arc<Shared>,
     /// The job itself, where no thread has it.
     local: Option<Box<dyn Job>>,
@@ -599,7 +660,8 @@ pub(crate) fn run<J: Job + 'static>(
     let local = if thread.is_none() { take(&slot) } else { None };
     let mut params = p.clone();
     params["job"] = json!(id);
-    s.jobs.running.push(Running { id, label: label.clone(), then: then.map(|command| (command, params)), shared, local, thread });
+    let (then, read_roots) = (then.map(|command| (command, params)), s.read_roots.clone());
+    s.jobs.running.push(Running { id, label: label.clone(), then, read_roots, shared, local, thread });
     Ok(Output { value: json!({"job": id, "label": label}), ..Output::default() })
 }
 
@@ -638,7 +700,9 @@ impl Session {
             let result = match (result, job.then) {
                 (Ok(out), Some((command, params))) if !out.audio.is_empty() || out.recordings.is_some() => {
                     self.jobs.ready = Some((id, out));
+                    let own = std::mem::replace(&mut self.read_roots, job.read_roots);
                     let placed = self.execute(command, &params);
+                    self.read_roots = own;
                     self.jobs.ready = None;
                     placed
                 }

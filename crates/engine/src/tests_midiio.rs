@@ -109,6 +109,32 @@ fn reversed_hold_exports_the_tempo_inside_the_stretch() {
 }
 
 #[test]
+fn the_song_ends_at_its_end_marker_in_a_midi_file_as_it_does_in_audio() {
+    let mut s = Session::default();
+    for (start, len) in [(0, 96), (384, 768), (1536, 96)] {
+        run(&mut s, "note.add", json!({"channel": 0, "start": start, "key": 60, "len": len}));
+    }
+    run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0, "len": 1920}));
+    // A second placement that starts past the end is never heard.
+    run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 1, "start": 2304, "len": 384}));
+    run(&mut s, "marker.add", json!({"tick": 768, "kind": "end"}));
+    assert_eq!(s.project.song_len(), 768);
+    let dir = folder("end-marker");
+    for expand in [false, true] {
+        let path = dir.join(format!("end-{expand}.mid"));
+        run(&mut s, "file.exportMidi", json!({"path": path, "what": "song", "expand": expand}));
+        let smf = midi::read(&std::fs::read(path).unwrap()).unwrap();
+        let notes: Vec<_> = smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.start, n.len))).collect();
+        assert_eq!(notes, [(0, 96), (384, 384)], "as heard: {expand}");
+    }
+    // A pattern has no end marker: it keeps every note.
+    let path = dir.join("pattern.mid");
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    let smf = midi::read(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(smf.tracks.iter().map(|t| t.notes.len()).sum::<usize>(), 3);
+}
+
+#[test]
 fn reversed_pulse_exports_each_tempo_change() {
     let mut s = Session::default();
     run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 50.0 / 512.0], [24, 170.0 / 512.0]]}));
@@ -1256,6 +1282,97 @@ fn a_file_goes_into_the_pattern_of_one_channel_whole_or_one_part_of_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Exports the pattern of a new `kind` channel holding `keys` and imports the file back into a
+/// new pattern of that channel: the keys it comes back on.
+fn round_trip(test: &str, kind: &str, keys: &[u8]) -> Vec<u8> {
+    let dir = folder(test);
+    let path = dir.join("beat.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": kind}));
+    let ch = s.channel;
+    for (i, key) in keys.iter().enumerate() {
+        run(&mut s, "note.add", json!({"channel": ch, "start": i * 96, "key": key}));
+    }
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    let into = run(&mut s, "pattern.add", json!({}))["pattern"].as_u64().unwrap() as usize;
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch, "pattern": into}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    notes_of(&s, into, ch).into_iter().map(|(_, _, key, _)| key).collect()
+}
+
+#[test]
+fn drum_pads_notes_survive_a_midi_round_trip_into_their_own_channel() {
+    // Pad n plays only on ROOT_KEY + n: the file's percussion keys must come back on the pads.
+    assert_eq!(round_trip("pads-trip", "drum-pads", &[60, 61, 75]), [60, 61, 75]);
+}
+
+#[test]
+fn drum_synth_notes_survive_a_midi_round_trip_into_their_own_channel() {
+    // The Drum Synth tunes its hit by the key; the file carries its sound's percussion key.
+    assert_eq!(round_trip("synth-trip", "drum-synth", &[60]), [60]);
+}
+
+#[test]
+fn a_general_midi_drum_part_lands_on_the_pads_and_what_has_no_pad_is_counted() {
+    let dir = folder("gm-pads");
+    let path = saved(&dir, "song.mid", &song());
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    let ch = s.channel;
+    // Kick, closed hat and snare on the pads from the first up; the shaker (82) is past the last pad.
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch, "part": 2}));
+    let keys: Vec<u8> = notes_of(&s, 0, ch).into_iter().map(|(_, _, key, _)| key).collect();
+    assert_eq!(keys, [60, 66, 62]);
+    assert!(keys.iter().all(|key| loopcraft_project::drum_pads::pad_of(*key).is_some()), "every note plays a pad: {keys:?}");
+    assert_eq!(out["dropped"]["drum notes of a sound the Drum Pads have no pad for"], 1, "{out}");
+    // A melodic part into the same channel keeps its own keys.
+    let other = run(&mut s, "pattern.add", json!({}))["pattern"].as_u64().unwrap() as usize;
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch, "part": 0, "pattern": other}));
+    assert_eq!(notes_of(&s, other, ch).into_iter().map(|(_, _, key, _)| key).collect::<Vec<_>>(), [36, 38, 36]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_of_drums_and_melody_maps_only_the_percussion_channel_into_a_drum_channel() {
+    let dir = folder("mixed-drums");
+    // One track: kicks on the percussion channel, a melodic note on the first channel.
+    for kicks in [1, 2] {
+        let mut notes: Vec<midi::Note> = (0..kicks).map(|i| note(i * 480, 120, 36, 110, DRUMS)).collect();
+        notes.push(note(960, 120, 64, 100, 0));
+        let path = saved(&dir, &format!("mixed{kicks}.mid"), &Smf { ppq: 480, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() });
+        // The kick plays the first pad and the Drum Synth untuned, both on C5; the melody keeps its key.
+        for kind in ["drum-pads", "drum-synth"] {
+            let mut s = Session::default();
+            run(&mut s, "channel.add", json!({"kind": kind}));
+            let ch = s.channel;
+            run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch}));
+            let keys: Vec<u8> = notes_of(&s, 0, ch).into_iter().map(|(_, _, key, _)| key).collect();
+            let mut want = vec![ROOT_KEY; kicks as usize];
+            want.push(64);
+            assert_eq!(keys, want, "{kind} with {kicks} kicks");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_drum_machine_maps_a_part_of_drums_and_melody_whole_only_when_it_is_mostly_drums() {
+    let dir = folder("mixed-kit");
+    // One track: snares on the percussion channel, a melodic note on the first channel.
+    for (snares, want) in [(1, vec![38, 64]), (2, vec![61, 61, 65])] {
+        let mut notes: Vec<midi::Note> = (0..snares).map(|i| note(i * 480, 120, 38, 110, DRUMS)).collect();
+        notes.push(note(960, 120, 64, 100, 0));
+        let path = saved(&dir, &format!("kit{snares}.mid"), &Smf { ppq: 480, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() });
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "drum-machine"}));
+        let ch = s.channel;
+        run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch}));
+        let keys: Vec<u8> = notes_of(&s, 0, ch).into_iter().map(|(_, _, key, _)| key).collect();
+        assert_eq!(keys, want, "{snares} snares");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn only_the_parts_chosen_come_into_a_project() {
     let dir = folder("parts");
@@ -1337,6 +1454,18 @@ fn only_the_parts_chosen_come_into_a_project() {
     assert_eq!(s.view.midi_import.as_ref().unwrap().options.parts, Some(vec![1]));
     run(&mut s, "view.midiImport", json!({"split": "single"}));
     assert_eq!(s.view.midi_import.as_ref().unwrap().options.parts, None);
+
+    run(&mut s, "view.midiImport", json!({"path": path, "split": "byTrack"}));
+    run(&mut s, "view.midiImport", json!({"parts": [0, 2]}));
+    run(&mut s, "view.midiImport", json!({"tempo": false}));
+    assert_eq!(s.view.midi_import.as_ref().unwrap().options.parts, Some(vec![0, 2]));
+    run(&mut s, "view.midiImport", json!({"path": path, "mode": "newProject"}));
+    let shown = s.view.midi_import.as_ref().unwrap();
+    assert_eq!(shown.options.parts, None);
+    let mut params = json!(shown.options);
+    params["path"] = json!(shown.path);
+    run(&mut s, "file.importMidi", params);
+    assert_eq!(names(&s, 0), ["Bass", "Pad", "Lead"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2522,18 +2651,98 @@ fn an_as_heard_cut_arpeggio_leads_each_layer_with_the_keys_it_still_holds() {
         smf.tracks.iter().map(|t| t.notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>()).collect::<Vec<_>>()
     };
     let whole = keys(&mut s);
-    assert_eq!(whole[1], [(0, 60)], "unsliced, the child plays the chord's first key");
-    // Both pieces: the parent carries its arpeggio on; the child's first key has ended, so its
-    // second starts at the cut, as playback starts it.
+    assert_eq!(whole[1], [(0, 60), (0, 64)], "unsliced, the child (which does not arpeggiate) plays every key");
+    // Both pieces: the parent carries its arpeggio on, and the child the key it still holds.
     run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ}));
     let both = keys(&mut s);
     assert_eq!(both[0], whole[0], "the parent's arpeggio goes on through the cut");
-    assert_eq!(both[1], [(0, 60), (PPQ, 64)], "the child starts the key it still holds at the cut");
+    assert_eq!(both[1], whole[1], "the child's held key goes on through the cut");
     // The second piece alone: both start there, each with the keys it still holds.
     run(&mut s, "playlist.removeClip", json!({"clip": 0}));
     let alone = keys(&mut s);
     assert_eq!(alone.len(), 2, "the child has notes too");
     assert_eq!(alone[0].iter().map(|n| (n.0 >= PPQ, n.1)).collect::<BTreeSet<_>>(), BTreeSet::from([(true, 60), (true, 64)]));
     assert_eq!(alone[1], [(PPQ, 64)], "the child plays the key it still holds");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_layered_arpeggio_held_by_its_longer_key_goes_on_through_a_cut() {
+    let dir = folder("cut-layer-arp");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let synth = |s: &mut Session| run(s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+    let (parent, child) = (synth(&mut s), synth(&mut s));
+    run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+    run(&mut s, "channel.settings", json!({"channel": child, "arp": "up", "arp_rate": "2 steps"}));
+    // The first key ends before the arpeggio's second step; the second is held past the slice,
+    // and past the step where the arpeggio comes round to the first again.
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 12}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 64, "len": 3 * PPQ / 2}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    let keys = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        smf.tracks.iter().map(|t| t.notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let whole = keys(&mut s);
+    assert!(whole[1].contains(&(PPQ / 2, 64)), "unsliced, the child's arpeggio runs on while the second key is held");
+    assert!(whole[1].contains(&(PPQ, 64)) && !whole[1].contains(&(PPQ, 60)), "the key let go leaves the arpeggio: {:?}", whole[1]);
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": PPQ / 2}));
+    assert_eq!(keys(&mut s)[1], whole[1], "the cut starts nothing the unsliced chord does not play");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_layer_left_no_room_by_its_parents_arpeggio_starts_nothing_at_a_cut() {
+    let dir = folder("cut-layer-full");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let synth = |s: &mut Session| run(s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+    let (parent, child) = (synth(&mut s), synth(&mut s));
+    run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+    // The parent's arpeggio and its echoes take every event the first key becomes.
+    run(&mut s, "channel.settings", json!({"channel": parent, "arp": "up", "arp_rate": "1 step", "echoes": 16}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 12}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 64, "len": 2 * PPQ}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    let keys = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        smf.tracks.iter().map(|t| t.notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let whole = keys(&mut s);
+    assert!(whole[1].contains(&(0, 60)) && whole[1].contains(&(0, 64)), "the child still plays the whole chord: {:?}", whole[1]);
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 6}));
+    assert_eq!(keys(&mut s), whole, "the cut starts nothing the unsliced chord does not play");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_as_heard_layered_arpeggio_that_plays_off_the_keyboard_stays_silent_through_a_cut() {
+    let dir = folder("cut-layer-off-keys");
+    let path = dir.join("song.mid");
+    let mut s = Session::default();
+    let synth = |s: &mut Session| run(s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+    let (parent, child) = (synth(&mut s), synth(&mut s));
+    run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+    // Four octaves down, the child's only step plays the chord's lower key below the keyboard: nothing.
+    run(&mut s, "channel.settings", json!({"channel": child, "arp": "up", "arp_rate": "2 steps", "coarse": -48}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 36, "len": 6}));
+    run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 24}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+    run(&mut s, "options.playCutNotes", json!({"on": true}));
+    let keys = |s: &mut Session| {
+        run(s, "file.exportMidi", json!({"path": path, "what": "song", "expand": true}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        smf.tracks.iter().map(|t| t.notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let whole = keys(&mut s);
+    assert!(whole.get(1).is_none_or(Vec::is_empty), "unsliced, the child plays nothing: {whole:?}");
+    // Sliced after the lower key has ended, the higher key leads what is left: still nothing starts.
+    run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 12}));
+    assert_eq!(keys(&mut s), whole, "the cut starts nothing the unsliced chord does not play");
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -26,7 +26,10 @@ uses, which it refers to by path.
 New, Open, Recent, Revert, the demo songs and the templates replace the open project. So do a
 project file dropped on the window (or opened from the [browser](browser.md)) and a backup opened
 from File settings. With unsaved changes each of them asks first: **Save** (and then goes ahead,
-unless the save was cancelled), **Don't save** or **Cancel**.
+unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
+plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
+with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
+Save writes in place or first asks where.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
@@ -50,7 +53,9 @@ goes into the user data folder instead, so save early.
   made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
-  removes it. If it is still there at the next start, LoopCraft offers to recover it.
+  removes it. If it is still there at the next start, LoopCraft offers to recover it. Closing that
+  question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
+  Each open window keeps a copy of its own. When several are left, each start offers the newest.
 
 ## Demo songs
 
@@ -90,7 +95,8 @@ They start at the tempo of a new project. The ones with a master chain end in a 
 Maximizer with its ceiling at -1 dB.
 
 **File ▸ Save as template…** asks for a name and keeps the open project as a template of your own,
-in a `templates` folder in the user data folder. Yours are listed under the starters in **File ▸ New
+in a `templates` folder in the user data folder. If you already have a template of that name, it
+asks before replacing it. Yours are listed under the starters in **File ▸ New
 from template**, in alphabetical order, and open untitled as the starters do (unsaved work is asked
 about first). A command opens one with `file.newFromTemplate` and its name (`file.templates` lists
 every template); one of yours with the name of a starter is the one that command opens, and
@@ -105,11 +111,22 @@ deleted) is packed from the audio held in memory, as a WAV file. Any other file 
 when the package is written is left out, and that includes a SoundFont, even one that still plays:
 its `.sf2` is needed. The export still finishes; the hint bar names what it left out on one line,
 which a long path or several files can cut short. `file.exportZip` run by a script or an agent
-lists every file left out in its answer's `warnings`. **File ▸ Open zipped loop package…** unpacks the samples into a folder beside the zip (named
+lists every file left out in its answer's `warnings`. **File ▸ Open zipped loop package…** unpacks the samples into a new folder beside the zip (named
 after it, ending `_unpacked`) and opens the project unsaved: save it where you want to keep it. **File ▸ Open…** (Ctrl+O) and
 dropping a `.zip` on the window open a package the same way. Like opening a project, each asks
 first when the open project has unsaved changes, and a zip without a project in it is reported
 without closing the open one.
+If that folder is already there, from an earlier open or your own, it is left as it is and the
+samples go to `_unpacked_2`, then `_unpacked_3` and so on. Two samples whose names differ only
+by case (`Kick.wav` and `kick.wav`) are one file name on Windows and macOS, so the second is
+unpacked with a number in front (`2_kick.wav`), and each sampler still plays its own. A numbered
+name that would pass 255 bytes (fewer characters when they are not plain ASCII) is shortened before its extension. Folders whose names differ only by case are one folder, named as it first comes in the package. A package whose samples are in more than 64 folders does not open. A sample whose full path
+would be longer than the system can open (4096 bytes on Linux, 1024 on macOS and FreeBSD) is not unpacked, and
+the open fails. On Linux, macOS and FreeBSD, opening a package with samples also needs leave to
+list the zip's folder, not only to write in it. If the open
+fails after some samples were unpacked, they stay in the new folder, and the message names it:
+the open removes nothing, so it cannot remove a file that something else put there meanwhile.
+Delete the folder when you no longer want it.
 
 The size limit for opening and exporting a package is 256 MiB, including ZIP headers. Export
 stores every entry without compression. If you repack the ZIP, choose **Store** for every entry,
@@ -205,7 +222,7 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 |---|---|---|
 | Format | WAV, FLAC, MP3, OGG, MIDI | WAV and FLAC hold the sound exactly; MP3 and OGG (Ogg Vorbis, desktop app only) are small copies; MIDI holds the notes |
 | Range | Full song, Pattern, Loop region | The loop region must be set in the playlist first |
-| Files | One file, Mixer tracks, Channels, Playlist tracks | Split exports write numbered files in a folder. Mixer tracks contain each audible insert after its effects, pan and fader, including returns fed by sends. Channels render one channel at a time. Playlist tracks (song or loop) render each track’s clips from the start of the range, with automation from every lane |
+| Files | One file, Mixer tracks, Channels, Playlist tracks | Split exports write numbered files in a folder. Mixer tracks contain each audible insert after its effects, pan and fader, including returns fed by sends. Channels render one channel at a time, with the sound of the channels it plays when it is a Layer: that sound is in the Layer’s file, and a layered channel’s own file holds only its own notes and clips. Playlist tracks (song or loop) render each track’s clips from the start of the range, with automation from every lane |
 | Include master | on, off | With Mixer tracks, also write the full mix (normally `00 Master.wav`). Master effects applies to that file alone in this mode |
 | Sample rate | 44.1, 48, 88.2, 96 kHz | MP3: 44.1 or 48 kHz |
 | Bit depth | 16 bit, 24 bit, 32 bit float | FLAC: 16 or 24. MP3 and OGG show **Bitrate** instead: 128, 160, 192, 256 or 320 kbit/s |
@@ -216,17 +233,28 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 | Normalise | Off, 0, -0.3, -1, -3 dB | Brings the peak to that level |
 | Insert effects | on, off | On by default. Turn off to bypass effects on all mixer inserts for this audio export. Master effects and live playback keep their own settings |
 | Master effects | on, off | Off bypasses the effects on the master |
+| Markers | on, off | WAV of the full song or loop region: write the playlist markers as cue points (see below) |
 | As heard | on, off | MIDI only: write what is heard instead of what is written (see [What a MIDI file holds](#what-a-midi-file-holds)) |
 | One track | on, off | MIDI only: one track for all channels, a format 0 file |
 
 The line at the bottom gives the length and an estimate of the size. Export uses the same code as
 playback, so the file is what you heard.
 
+A WAV file of the full song or the loop region can carry the playlist's markers as cue points,
+which audio editors and samplers show as markers: turn on **Markers** in the dialog, or run
+`file.export` with `markers: true`. Each marker lands on the frame where playback reaches it, at
+the tempo it plays at. In the full song a skip or jump marker is where playback reaches it, the
+marker it lands on is on that same frame, and a marker playback passes over, or that lies after a
+stop marker, gets no cue; neither does one on the very end of the range, where the file has ended.
+The sound is the same as without them, and patterns, other formats and an export without the
+option get none.
+
 ### What a MIDI file holds
 
 A MIDI export takes the range (full song or pattern), **As heard** and **One track** from the
 dialog, and nothing else of it. The song is the playlist as it plays: each pattern clip gives the
-notes that start inside it, once, where it lies; muted clips and muted tracks give nothing.
+notes that start inside it, once, where it lies; muted clips and muted tracks give nothing. An
+end marker ends the file's notes as it ends playback: a note held across it stops there.
 
 | In the project | In the file |
 |---|---|
@@ -299,16 +327,17 @@ Two more ways to make audio from the project:
 
 **Render as audio clip** and **Render and replace** ask first: turn **Master effects** off to leave
 the master track's effects out of the audio, which plays through them again in the playlist (the
-mixer tracks' effects stay in). **Quick render** goes ahead with the last choice. Both render in the
-background too: the clip arrives, as one undo step, when the render is done. A pattern that is
-edited before then keeps its clips, and the audio is kept in the recordings folder.
+mixer tracks' effects stay in). The master's level, pan and stereo settings are never in the
+audio: they apply when the playlist plays it. **Quick render** goes ahead with the last choice. Both
+render in the background too: the clip arrives, as one undo step, when the render is done. A pattern
+that is edited before then keeps its clips, and the audio is kept in the recordings folder.
 
 The dialog targets the pattern selected when it opens, even if you move it or select another.
 Opening a project closes the dialog. Automation can set the same switch with
 `pattern.setRenderMasterFx` and a boolean `master_fx` before calling `pattern.quickRender`.
 
 **Tools ▸ Purge unused audio clips** removes sampler channels that were made for audio clips and no
-longer have any.
+longer have any. A channel that has notes, or is layered under one that does, stays.
 
 ## Known limits
 

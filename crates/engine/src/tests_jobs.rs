@@ -106,7 +106,7 @@ fn a_job_writes_byte_for_byte_what_the_render_at_once_writes() {
             };
             let tail = if params["tail_mode"] == "cut" { 0.0 } else { 0.5 };
             let (audio, body) = render_span(Arc::new(project), s.bank(), o.sample_rate, mode, span, tail);
-            assert!(std::fs::read(at("once")).unwrap() == o.encode(o.shape(audio, body)).unwrap(), "{name}: the command no longer writes what it did");
+            assert!(std::fs::read(at("once")).unwrap() == o.encode(o.shape(audio, body), &[]).unwrap(), "{name}: the command no longer writes what it did");
         }
         let (seen, sliced) = background(&mut s, "file.export", &to("sliced"), |_, _| {});
         assert!(seen.len() > 2 && seen.windows(2).all(|pair| pair[0] <= pair[1]) && seen.last() == Some(&1.0), "{name}: progress {seen:?}");
@@ -131,6 +131,31 @@ fn unmastered(s: &Session) -> Vec<loopcraft_project::Insert> {
     let mut mixer = s.project.mixer.clone();
     mixer[0].effects.clear();
     mixer
+}
+
+#[test]
+fn a_folder_in_place_of_a_later_stem_leaves_the_earlier_files_alone() {
+    let (mut s, dir) = demo("blocked-stem");
+    let params = json!({"path": dir.to_str().unwrap(), "sample_rate": 8000, "split": "channels", "mode": "pattern"});
+    let rendered = s.execute("file.export", &params).unwrap();
+    let stems = rendered["files"].as_array().unwrap();
+    let first = Path::new(stems[0].as_str().unwrap());
+    let second = Path::new(stems[1].as_str().unwrap());
+    std::fs::write(first, b"previous take").unwrap();
+    std::fs::remove_file(second).unwrap();
+    std::fs::create_dir(second).unwrap();
+    let before = files(&dir);
+
+    let (_, result) = background(&mut s, "file.export", &params, |_, _| {});
+    assert!(result.unwrap_err().contains(second.file_name().unwrap().to_str().unwrap()));
+    assert!(second.is_dir());
+    assert!(files(&dir) == before);
+
+    std::fs::remove_dir(second).unwrap();
+    s.execute("file.export", &params).unwrap();
+    assert_ne!(std::fs::read(first).unwrap(), b"previous take");
+    assert!(second.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

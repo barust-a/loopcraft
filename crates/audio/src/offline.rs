@@ -18,7 +18,7 @@ const BLOCK: usize = 1024;
 const QUIET: f32 = 1e-5;
 
 /// An effect chain run over a buffer offline, as the mixer runs the effects of an insert (the
-/// same [`FxChain`]): what the audio editor applies to a selection. Like [`Offline`], it can be
+/// same `FxChain`): what the audio editor applies to a selection. Like [`Offline`], it can be
 /// put down and picked up again, a block at a time.
 pub struct FxRender {
     slots: Vec<EffectSlot>,
@@ -281,6 +281,22 @@ impl Offline {
             self.block();
         }
         !matches!(self.phase, Phase::Done)
+    }
+
+    /// Keeps where song playback reaches each playlist marker ([`Self::cues`]). Before the first step.
+    pub fn keep_cues(&mut self) {
+        self.r.cues = Some(Vec::new());
+    }
+
+    /// The frames of the audio at which song playback reached a playlist marker, in order and each
+    /// once, as far as it has rendered: the frame it plays the marker's tick on, which is where a
+    /// skip or jump lands, on the tempo it plays at. Empty unless kept ([`Self::keep_cues`]).
+    /// (What the mix is late by is cut from the audio's start, so its frames are the renderer's.)
+    pub fn cues(&self) -> Vec<usize> {
+        let mut frames: Vec<usize> = self.r.cues.iter().flatten().map(|f| f.round().max(0.0) as usize).collect();
+        frames.sort_unstable();
+        frames.dedup();
+        frames
     }
 
     /// The installed plugins that did not load where this render would have heard them so far:

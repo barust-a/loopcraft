@@ -17,7 +17,7 @@ Each row is a channel: one instrument. From left to right:
 | Light | Mute. Right-click to solo; right-click again to bring the others back |
 | First knob | Pan |
 | Second knob | Volume |
-| Number box | The mixer track the channel plays into. Drag up or down, or turn the wheel over it. **—** is the master |
+| Number box | The mixer track the channel plays into. Drag up or down, or turn the wheel over it. Hold <kbd>Shift</kbd> as you drag for finer control. **—** is the master |
 | Name | Click to open the instrument's window. Drag up or down to move the row. Right-click for the menu |
 | Thin bar | Selects the channel |
 | Small light in the name | Lit while the channel plays: its own notes, the steps of its arpeggio, its echoes, and the notes of a channel it is [layered](#layers) under. It fades out rather than snapping off |
@@ -62,6 +62,11 @@ selector's list in the toolbar: click the pattern name, then right-click a patte
 | Merge with next | Adds the next pattern's notes to this one and removes the next. Notes in the same place are both kept. Clips of the removed pattern play the merged one |
 | Split by channel | Makes one new pattern for each channel that has notes. The original and the playlist stay as they are |
 | Delete | Removes the pattern and its playlist clips. A project always keeps one pattern |
+
+When you merge a fixed-length pattern with an **Auto** pattern, the longer loop wins.
+If the **Auto** loop is longer than 64 bars, hidden notes in the fixed-length pattern
+that extend past that loop prevent the merge. For example, a one-bar pattern merges
+with a 65-bar loop, but a hidden note in bar 66 leaves both patterns unchanged.
 
 The Patterns menu also has:
 

@@ -19,7 +19,7 @@ use vst3::Steinberg::Vst::{
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPlugView, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory, IPluginFactoryTrait,
-    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, uint32,
+    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kNotImplemented, kResultFalse, kResultOk, tresult, uint32,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -35,6 +35,25 @@ const CONTROLLER: TUID = [7; 16];
 /// listed: it is made by its id.
 const BROKEN_PARAMS: TUID = [11; 16];
 const CRASHING_CONTROLLER: TUID = [12; 16];
+/// A synth whose controller has more state than one may be, and that controller.
+const LARGE: TUID = [76; 16];
+const LARGE_CONTROLLER: TUID = [77; 16];
+/// A synth whose controller fails to give its state, and that controller.
+const FAILING: TUID = [78; 16];
+const FAILING_CONTROLLER: TUID = [79; 16];
+/// A synth whose controller has no state of its own and says so, and that controller.
+const STATELESS: TUID = [80; 16];
+const STATELESS_CONTROLLER: TUID = [81; 16];
+
+/// Writes a byte more than a state may be, and answers what the stream did.
+fn write_too_much(state: *mut IBStream) -> tresult {
+    // SAFETY: the host passes a live stream, open until the call returns; it reads the bytes in it.
+    unsafe {
+        let Some(stream) = ComRef::from_raw(state) else { return kInvalidArgument };
+        let mut bytes = vec![0u8; loopcraft_project::hosted::MAX_STATE + 1];
+        stream.write(bytes.as_mut_ptr().cast(), bytes.len() as int32, std::ptr::null_mut())
+    }
+}
 
 thread_local! {
     /// The process context the last block played on this thread was handed, `None` for none.
@@ -145,6 +164,9 @@ impl IComponentTrait for Stand {
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(stream) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        if self.gain.get() > 100.0 {
+            return write_too_much(state);
+        }
         let mut bytes = self.gain.get().to_le_bytes();
         let mut written = 0;
         unsafe { stream.write(bytes.as_mut_ptr().cast(), 4, &mut written) };
@@ -258,6 +280,10 @@ const LEVEL: ParamID = 14;
 /// one crashes when asked how many it has.
 struct Controller {
     crash: bool,
+    /// It has more state than one may be.
+    large: bool,
+    /// What it answers when asked for its state, other than writing too much.
+    answer: tresult,
 }
 
 impl Class for Controller {
@@ -280,8 +306,8 @@ impl IEditControllerTrait for Controller {
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
         kResultOk
     }
-    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
-        kResultOk
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        if self.large { write_too_much(state) } else { self.answer }
     }
     unsafe fn getParameterCount(&self) -> int32 {
         if self.crash {
@@ -393,7 +419,19 @@ impl Component {
 }
 
 /// The stand-in behind a split component's interface pointer.
+///
+/// # Safety
+/// `this` is a pointer [`Component::make`] handed out (or `query` handed back), and the caller
+/// holds a reference to it for as long as the returned borrow is used.
 unsafe fn stand<'a, T>(this: *mut T) -> &'a Stand {
+    // SAFETY: every interface pointer to the component is the address of its `Box`: `Component`
+    // is `repr(C)` with the vtable pointer first, and `make` and `query` hand out that address
+    // itself. The host calls through it only while it holds a reference, so the `Box` is alive and
+    // stays so for the call; the callbacks below use the borrow only within their own call and
+    // never release, so it ends before any release can free the component. It is a shared borrow,
+    // and `Stand` changes only through its `Cell` and `RefCell`, which need one caller at a time:
+    // the host makes component calls (setup, state, teardown) one after another on its main
+    // thread, and audio runs through the processor `query` hands out, a separate `Stand`.
     unsafe { &(*this.cast::<Component>()).stand }
 }
 
@@ -411,9 +449,13 @@ static COMPONENT: IComponentVtbl = IComponentVtbl {
 };
 
 unsafe extern "system" fn query(this: *mut FUnknown, iid: *const TUID, obj: *mut *mut c_void) -> tresult {
+    // SAFETY: the host passes an interface id and a slot for the answer, both valid for the call
+    // or null; null is refused here.
     let (Some(iid), Some(obj)) = (unsafe { iid.as_ref() }, unsafe { obj.as_mut() }) else { return kInvalidArgument };
     let iid = iid.map(byte);
     if [FUnknown::IID, IPluginBase::IID, IComponent::IID].contains(&iid) {
+        // SAFETY: `this` is the live component the host queried through (see `stand`); the
+        // reference this takes is the one the host gets back in `obj` and releases later.
         unsafe { add_ref(this) };
         *obj = this.cast();
         kResultOk
@@ -427,49 +469,72 @@ unsafe extern "system" fn query(this: *mut FUnknown, iid: *const TUID, obj: *mut
 }
 
 unsafe extern "system" fn add_ref(this: *mut FUnknown) -> uint32 {
+    // SAFETY: the caller holds a reference to the component (see `stand`), so its `Box` is alive;
+    // the borrow ends with this statement, and the count is atomic, so other holders may count too.
     unsafe { &*this.cast::<Component>() }.refs.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 unsafe extern "system" fn release(this: *mut FUnknown) -> uint32 {
+    // SAFETY: the caller gives up a reference it holds, so the `Box` is alive until the count goes
+    // down; the borrow ends with this statement, before the `Box` may be freed below.
     let left = unsafe { &*this.cast::<Component>() }.refs.fetch_sub(1, Ordering::SeqCst) - 1;
     if left == 0 {
         RELEASED.lock().unwrap().push("component");
+        // SAFETY: `this` is the pointer `Box::into_raw` gave `make` (see `stand`). The count is
+        // atomic, so only the release that takes it from one to nothing sees `left == 0`: that one
+        // held the last reference, nobody else can reach the component, and it is freed once.
         drop(unsafe { Box::from_raw(this.cast::<Component>()) });
     }
     left
 }
 
 unsafe extern "system" fn initialize(this: *mut IPluginBase, context: *mut FUnknown) -> tresult {
+    // SAFETY: the host calls through a component it holds a reference to (see `stand`), and the
+    // borrow lasts only for this call. `context` is only passed on, never read.
     unsafe { stand(this).initialize(context) }
 }
 unsafe extern "system" fn terminate(this: *mut IPluginBase) -> tresult {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).terminate() }
 }
 unsafe extern "system" fn no_controller(this: *mut IComponent, class_id: *mut TUID) -> tresult {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).getControllerClassId(class_id) }
 }
 unsafe extern "system" fn io_mode(this: *mut IComponent, mode: IoMode) -> tresult {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).setIoMode(mode) }
 }
 unsafe extern "system" fn bus_count(this: *mut IComponent, kind: MediaType, dir: BusDirection) -> int32 {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).getBusCount(kind, dir) }
 }
 unsafe extern "system" fn bus_info(this: *mut IComponent, kind: MediaType, dir: BusDirection, index: int32, bus: *mut BusInfo) -> tresult {
+    // SAFETY: `this` as in `initialize`. The stand-in only checks `bus` for null before writing
+    // through it; it is the host that passes a `BusInfo` of its own, valid and lent to this call
+    // alone until it returns.
     unsafe { stand(this).getBusInfo(kind, dir, index, bus) }
 }
 unsafe extern "system" fn routing_info(this: *mut IComponent, input: *mut RoutingInfo, output: *mut RoutingInfo) -> tresult {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).getRoutingInfo(input, output) }
 }
 unsafe extern "system" fn activate_bus(this: *mut IComponent, kind: MediaType, dir: BusDirection, index: int32, on: TBool) -> tresult {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).activateBus(kind, dir, index, on) }
 }
 unsafe extern "system" fn set_active(this: *mut IComponent, on: TBool) -> tresult {
+    // SAFETY: as in `initialize`.
     unsafe { stand(this).setActive(on) }
 }
 unsafe extern "system" fn set_state(this: *mut IComponent, state: *mut IBStream) -> tresult {
+    // SAFETY: `this` as in `initialize`. The stand-in only checks `state` for null before reading
+    // from it; it is the host that passes a live stream it keeps open until the call returns.
     unsafe { stand(this).setState(state) }
 }
 unsafe extern "system" fn get_state(this: *mut IComponent, state: *mut IBStream) -> tresult {
+    // SAFETY: `this` as in `initialize`. The stand-in only checks `state` for null before writing
+    // to it; it is the host that passes a live stream it keeps open until the call returns.
     unsafe { stand(this).getState(state) }
 }
 
@@ -526,12 +591,19 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let wanted = unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) };
         let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
-        if wanted == CONTROLLER.map(byte) || wanted == CRASHING_CONTROLLER.map(byte) {
+        if [CONTROLLER, CRASHING_CONTROLLER, LARGE_CONTROLLER, FAILING_CONTROLLER, STATELESS_CONTROLLER].iter().any(|c| wanted == c.map(byte)) {
             if iid != IEditController::IID {
                 return kResultFalse;
             }
             let crash = wanted == CRASHING_CONTROLLER.map(byte);
-            let made = ComWrapper::new(Controller { crash }).to_com_ptr::<IEditController>().map(|p| p.into_raw().cast());
+            let answer = match wanted {
+                w if w == FAILING_CONTROLLER.map(byte) => kResultFalse,
+                w if w == STATELESS_CONTROLLER.map(byte) => kNotImplemented,
+                _ => kResultOk,
+            };
+            let made = ComWrapper::new(Controller { crash, large: wanted == LARGE_CONTROLLER.map(byte), answer })
+                .to_com_ptr::<IEditController>()
+                .map(|p| p.into_raw().cast());
             unsafe { *obj = made.unwrap_or(std::ptr::null_mut()) };
             return if made.is_some() { kResultOk } else { kResultFalse };
         }
@@ -539,12 +611,17 @@ impl IPluginFactoryTrait for Factory {
             if iid != IComponent::IID {
                 return kResultFalse;
             }
+            // SAFETY: the host passes a slot for the object, valid for the call; the one reference
+            // `make` starts with is the host's, which its release gives back.
             unsafe { *obj = Component::make() };
             return kResultOk;
         }
         let (instrument, controller) = match wanted {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
+            w if w == LARGE.map(byte) => (true, Some(LARGE_CONTROLLER)),
+            w if w == FAILING.map(byte) => (true, Some(FAILING_CONTROLLER)),
+            w if w == STATELESS.map(byte) => (true, Some(STATELESS_CONTROLLER)),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
             _ => return kInvalidArgument,
         };
@@ -627,6 +704,36 @@ fn a_bundle_that_crashes_as_its_factory_is_released_says_so_and_stays_loaded() {
 }
 
 #[test]
+#[cfg(guarded)]
+fn a_scan_leaves_out_a_bundle_that_crashes_as_it_is_let_go() {
+    use crate::scan::{read_answer, reply, scan_files, vst3_found};
+    let _noting = NOTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("loopcraft-brittle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, cache) = (dir.join("brittle.vst3"), dir.join("plugins.json"));
+    std::fs::write(&file, b"stands for the bundle").unwrap();
+    // What the scanning process does with the file and prints, as the app reads it.
+    let look = |path: &Path| {
+        let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory { noted: false, crashes: true }).to_com_ptr().unwrap();
+        let module = Module::with_factory(factory, path, Some(Box::new(Closing)))?;
+        assert!(!module.plugins.is_empty(), "it lists its classes before it goes");
+        read_answer(&reply(vst3_found(module, &path.to_string_lossy())))
+    };
+    let (found, skipped) = scan_files(look, vec![file.clone()], Some(&cache));
+    assert!(found.is_empty(), "{found:?}");
+    assert!(matches!(&skipped[..], [why] if why.contains("crashed")), "{skipped:?}");
+    // And so it is cached: why it was left out, and none of the classes it listed.
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    let entry = &kept["entries"][0];
+    assert_eq!(entry["error"].as_str(), Some(skipped[0].as_str()));
+    assert_eq!(entry["found"].as_array().map(Vec::len), Some(0), "{entry}");
+    // The next scan reports it from the cache, without loading it again.
+    let (found, again) = scan_files(|_| panic!("looked at again"), vec![file], Some(&cache));
+    assert!(found.is_empty() && again == skipped, "{found:?} {again:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_copy_that_goes_lets_its_processor_go_before_its_component() {
     let _module = module();
     let _noting = NOTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -638,6 +745,21 @@ fn a_copy_that_goes_lets_its_processor_go_before_its_component() {
     assert!(RELEASED.lock().unwrap().is_empty());
     drop(split);
     assert_eq!(*RELEASED.lock().unwrap(), ["processor", "component"]);
+}
+
+#[test]
+fn the_last_copy_to_go_lets_its_plugin_go_before_its_bundle() {
+    let _noting = NOTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    RELEASED.lock().unwrap().clear();
+    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory { noted: true, crashes: false }).to_com_ptr().unwrap();
+    let module = Module::with_factory(factory, Path::new("last.vst3"), None).unwrap();
+    remember(&module);
+    let split = load(Path::new("last.vst3"), &hex(&SPLIT.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512).unwrap();
+    // The copy holds the bundle on its own now.
+    drop(module);
+    assert!(RELEASED.lock().unwrap().is_empty());
+    drop(split);
+    assert_eq!(*RELEASED.lock().unwrap(), ["processor", "component", "factory"]);
 }
 
 #[test]
@@ -656,6 +778,30 @@ fn an_instrument_plays_its_notes_at_their_frames_and_keeps_its_state() {
     super::tests::check_staggered_releases(&mut *synth);
     assert_eq!(synth.save(), Some(gain));
     assert!(synth.handle() >= 1 << 62);
+}
+
+/// More state than one may be, the component's or its controller's alone, is no state at all.
+#[test]
+fn a_state_too_large_is_not_saved_in_part_and_says_so() {
+    let _module = module();
+    let of = |gain: f32| [&b"LCV3\x04\0\0\0"[..], &gain.to_le_bytes()].concat();
+    for (cid, gain, fits) in [(&SYNTH, 0.25, true), (&SYNTH, 1000.0, false), (&LARGE, 0.25, false)] {
+        let mut synth = copy(cid, &of(gain));
+        assert_eq!((synth.save(), synth.too_large()), (fits.then(|| of(gain)), !fits), "gain {gain}");
+    }
+}
+
+/// A controller that fails to give its state gives no state at all, not the component's alone in
+/// place of the whole one last saved, and says it failed; one that has none of its own is no failure.
+#[test]
+fn a_state_its_controller_fails_to_give_is_not_saved_in_part() {
+    let _module = module();
+    let own = [&b"LCV3\x04\0\0\0"[..], &0.25f32.to_le_bytes()].concat();
+    let whole = [&own[..], b"theirs"].concat();
+    let mut failing = copy(&FAILING, &whole);
+    assert_eq!((failing.save(), failing.too_large(), failing.failed()), (None, false, true));
+    let mut stateless = copy(&STATELESS, &whole);
+    assert_eq!((stateless.save(), stateless.failed()), (Some(own), false));
 }
 
 #[test]

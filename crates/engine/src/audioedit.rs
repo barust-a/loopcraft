@@ -2,7 +2,7 @@
 //!
 //! The editor works on the sample of a sampler channel (or of one pad of a Drum Pads channel) and
 //! never on the user's file. Its edits (`loopcraft_dsp::edit`, `audio.op`) make a chain of their
-//! own, kept in memory with its own undo and redo ([`crate::audiochain`]): nothing is written
+//! own, kept in memory with its own undo and redo (`crate::audiochain`): nothing is written
 //! while the sample is being worked on. Applying the chain (`audio.commit`, or closing the editor
 //! with edits in it) writes one new WAV into the recordings folder, `<name> edit <n>.wav`, with
 //! the gain envelope drawn over it, and points the channel at it, as one undo step of the
@@ -20,7 +20,7 @@ use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
 use loopcraft_project::{
-    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, Clip, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, Untrimmed, drum_pads, sampler, slicer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,7 +145,7 @@ pub const COMMANDS: &[Command] = &[
         "Audio clip properties",
         "",
         "",
-        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
+        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), fade_out_past? (ticks past the clip's end the fade out reaches silence; 0 with a new fade_out; given, fade_out may begin before the clip), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
         clip_props,
     ),
 ];
@@ -282,6 +282,13 @@ pub struct State {
     pub tempo: Option<f64>,
     /// The batch dialog, when it is open.
     pub batch: Option<Batch>,
+}
+
+impl State {
+    /// The editor open on another sample: its own selection, view and marks, the same settings.
+    fn on(&self, channel: Option<u32>, pad: usize) -> State {
+        State { channel, pad, selection: None, cursor: 0, zoom: 0.0, scroll: 0.0, envelope: Vec::new(), markers: Vec::new(), tempo: None, ..self.clone() }
+    }
 }
 
 impl Default for State {
@@ -458,6 +465,24 @@ pub(crate) fn check(s: &mut Session) {
     }
 }
 
+/// Starts the editor afresh on a sample whose file is in `paths`, as on another sample, and drops
+/// the edits of any of them: its edits, gain envelope, marks and selection were made on audio the
+/// file no longer holds (a package unpacked again where one was), and [`check`] sees the same path.
+pub(crate) fn forget_files(s: &mut Session, paths: &[String]) {
+    let rewritten = |file: &str| paths.iter().any(|path| path == file);
+    let editor = &s.view.audio_editor;
+    let shown = s.project.channels.iter().find(|c| Some(c.id) == editor.channel).and_then(|c| file_of(&c.plugin, editor.pad));
+    let shown = shown.is_some_and(rewritten);
+    if shown {
+        s.view.audio_editor = editor.on(editor.channel, editor.pad);
+    }
+    if shown || s.editing.work.as_ref().is_some_and(|w| rewritten(&w.file)) {
+        s.editing.work = None;
+        mirror(s);
+        s.with_renderer(|r| r.preview(None));
+    }
+}
+
 impl Session {
     /// The audio the editor shows: the sample it is open on, with the edits not yet applied.
     pub fn editor_audio(&self) -> Option<Arc<AudioBuffer>> {
@@ -490,19 +515,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.project.channels.get(i).map(|c| c.id);
     let editor = &mut s.view.audio_editor;
     if (editor.channel, editor.pad) != (id, pad) {
-        // Another sample: its own selection, view and marks, the same settings.
-        *editor = State {
-            channel: id,
-            pad,
-            selection: None,
-            cursor: 0,
-            zoom: 0.0,
-            scroll: 0.0,
-            envelope: Vec::new(),
-            markers: Vec::new(),
-            tempo: None,
-            ..editor.clone()
-        };
+        *editor = editor.on(id, pad);
         s.editing.work = None;
         mirror(s);
     }
@@ -609,6 +622,10 @@ fn step_of(s: &mut Session, p: &Value, (i, pad): (usize, usize), buf: &Arc<Audio
     let made = match op {
         "copy" | "cut" => {
             let (from, to) = picked()?;
+            // Work::push refuses an empty sample. Keep the last copy if the cut cannot go ahead.
+            if op == "cut" && (from, to) == (0, frames) {
+                return Err(Error::BadParam("that would leave no audio at all".into()));
+            }
             s.editing.clipboard = Some(Arc::new(edit::cut(buf, from, to)));
             if op == "copy" {
                 return Ok(Err(json!({"copied": to - from})));
@@ -717,7 +734,7 @@ fn effect_slots(s: &Session, p: &Value) -> Result<(Vec<EffectSlot>, String)> {
     let mut plugin = Plugin::new(kind);
     let preset = text(p, "preset").filter(|name| !name.is_empty());
     if let Some(name) = preset {
-        crate::presets::load(&mut plugin, name)?;
+        crate::presets::load(&mut plugin, name, s.read_roots.as_ref())?;
     }
     let name = preset.map_or_else(|| kind.label().to_string(), |preset| format!("{} {preset}", kind.label()));
     Ok((vec![EffectSlot { plugin, ..EffectSlot::default() }], name))
@@ -1162,6 +1179,7 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = if reset { Some(1.0) } else { num(p, "stretch") };
     let keep = flag(p, "keep_length")?;
     let keep = if reset { Some(audio.stretch != 1.0 && audio.keep_length) } else { keep };
+    let reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
     if factor.is_some() || fit.is_some() {
         // Measure the source span once per gesture. At a stretch of one, an octave
         // up can run through twice the sample in the same number of ticks.
@@ -1206,20 +1224,33 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         let by = |ticks: Tick| (f64::from(ticks) * ratio).round().min(f64::from(MAX_TICK)) as Tick;
         (len, offset) = (by(original.len).max(1), by(original.offset));
         (audio.fade_in, audio.fade_out) = (by(before.fade_in), by(before.fade_out));
+        // (An earlier step of this drag may have turned it around: that is done again below.)
+        audio.reversed = before.reversed;
+        audio.untrimmed = before.untrimmed.map(|whole| Untrimmed { lead: whole.lead * ratio, len: whole.len * ratio }.clamped());
+        audio.fade_out_past = by(before.fade_out_past);
         (audio.stretch, audio.keep_length) = (target.stretch, target.keep_length);
         if anchor_end {
             len = len.min(end);
             start = end - len;
         }
     }
+    // A fade out asked for ends at the clip's end, unless it is asked to end past it.
+    let ends = tick(p, "fade_out").map(|_| 0);
+    audio.fade_out_past = tick(p, "fade_out_past").or(ends).unwrap_or(audio.fade_out_past);
+    // Asked where it ends, it may begin before the clip, as a part cut inside its fade keeps it.
+    let out = if tick(p, "fade_out_past").is_some() { MAX_TICK } else { len.saturating_add(audio.fade_out_past).min(MAX_TICK) };
     // (A fade that is not asked about stays: the part of a clip cut inside its fade keeps one longer than itself.)
-    for (key, fade) in [("fade_in", &mut audio.fade_in), ("fade_out", &mut audio.fade_out)] {
-        *fade = tick(p, key).map_or(*fade, |ticks| ticks.min(len));
+    for (key, fade, most) in [("fade_in", &mut audio.fade_in, len), ("fade_out", &mut audio.fade_out, out)] {
+        *fade = tick(p, key).map_or(*fade, |ticks| ticks.min(most));
     }
     for (key, shape) in [("curve_in", &mut audio.curve_in), ("curve_out", &mut audio.curve_out)] {
         *shape = crate::clips::curve(p, key)?.unwrap_or(*shape);
     }
-    audio.reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
+    if reversed != audio.reversed {
+        // Played forwards, a trimmed clip starts with what it played last.
+        offset = s.own_offset(&Clip { start, len, offset, audio, ..clip.clone() });
+        (audio.reversed, audio.untrimmed) = (reversed, None);
+    }
     audio.keep_length = keep.unwrap_or(audio.keep_length);
     // Nothing new is no step to undo.
     if (audio, start, len, offset) != (clip.audio, clip.start, clip.len, clip.offset)
@@ -1495,6 +1526,36 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_that_stretches_and_turns_a_clip_around_ends_as_one_edit_does() {
+        for (from, to) in [(true, false), (false, true), (true, true)] {
+            let (mut s, _, i) = session("stretch-turn");
+            s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 32_000]] });
+            s.execute("playlist.addClip", &json!({"audio": i, "track": 0, "start": 96, "len": 48})).unwrap();
+            let clip = s.edit().clips.last_mut().unwrap();
+            (clip.offset, clip.audio.reversed) = (4, from);
+            clip.audio.untrimmed = from.then_some(Untrimmed { lead: 10.0, len: 96.0 });
+            let before = s.project.clone();
+            s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 3, "reversed": to})).unwrap();
+            let once = s.project.clips[0].clone();
+            assert_eq!(once.audio.untrimmed.is_some(), from && to, "{from} to {to}");
+            assert_eq!(once.offset > 12, from && !to, "{from} to {to}: {once:?}");
+            let drags = [
+                [json!({"stretch": 2, "reversed": to}), json!({"stretch": 3, "reversed": to})],
+                [json!({"reversed": to}), json!({"stretch": 3})],
+                [json!({"stretch": 2, "reversed": !to}), json!({"stretch": 3, "reversed": to})],
+            ];
+            for (n, steps) in drags.into_iter().enumerate() {
+                s.project = before.clone();
+                for mut step in steps {
+                    (step["clip"], step["drag"]) = (json!(0), json!(format!("edge {n}")));
+                    s.execute("playlist.clipProps", &step).unwrap();
+                }
+                assert_eq!(s.project.clips[0], once, "{from} to {to}, drag {n}");
+            }
+        }
+    }
+
+    #[test]
     fn transposed_stretch_and_reset_scale_the_offset_and_fades_from_the_original_speed() {
         let (mut s, _, i) = session("stretch-reset");
         s.execute("playlist.addClip", &json!({"audio": i, "track": 0, "start": 0, "len": 96})).unwrap();
@@ -1609,10 +1670,12 @@ mod tests {
         }
         assert_eq!(s.project.clips, before);
 
-        // Each half of a sliced clip keeps the fade at its own outer end, and its share of one the cut is inside.
+        // Each half of a sliced clip keeps the fade at its own outer end, and its share of one the
+        // cut is inside. Played backwards, the short sample is silent long before the cut: the first
+        // half keeps the whole fade, which reaches silence past its end where the clip's did.
         s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96})).unwrap();
         let halves = [s.project.clips[0].audio, s.project.clips[2].audio];
-        assert_eq!(halves.map(|a| (a.fade_in, a.fade_out, a.reversed)), [(48, 96, true), (0, 384, true)]);
+        assert_eq!(halves.map(|a| (a.fade_in, a.fade_out, a.fade_out_past, a.reversed)), [(48, 384, 288, true), (0, 384, 0, true)]);
         for _ in 0..3 {
             s.execute("edit.undo", &json!({})).unwrap();
         }

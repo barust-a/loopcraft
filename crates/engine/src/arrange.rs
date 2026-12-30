@@ -1,9 +1,12 @@
 //! Arrangement commands: working on playlist clips as blocks of song, time markers, and tidying
 //! the channel list.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use loopcraft_project::{AudioProps, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, settle_groups};
+use loopcraft_project::{
+    AudioProps, AutomationClip, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, Untrimmed, settle_groups,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -56,6 +59,8 @@ pub struct Clipboard {
     /// The project they were copied in. Clips name their pattern or automation clip by its place
     /// in the project, which may be another by the time they are pasted: see [`relocate`].
     from: Option<Arc<Project>>,
+    /// Equal patterns may be removed independently. Their session IDs follow reordering and undo.
+    pattern_ids: Arc<crate::patterns::PatternIds>,
 }
 
 /// What a copied clip played in the project `then`, found in the project as it is `now`; `None`
@@ -102,7 +107,7 @@ pub(crate) fn set_snap(local: &mut Option<crate::views::Snap>, p: &Value) -> Res
 
 pub const COMMANDS: &[Command] = &[
     cmd("playlist.snap", "Playlist snap", "", "", SNAP_PARAMS, |s, p| set_snap(&mut s.view.arrange.snap, p)),
-    cmd("playlist.duplicateClip", "Duplicate clip", "", "", "clip (the copy follows it on the same track)", duplicate_clip),
+    cmd("playlist.duplicateClip", "Duplicate clip", "", "", "clip, start? (defaults to its end), track? (defaults to its track)", duplicate_clip),
     cmd("playlist.sliceClip", "Slice clip", "", "", "clip, tick (song position inside the clip)", slice_clip),
     cmd(
         "playlist.moveClips",
@@ -129,8 +134,22 @@ pub const COMMANDS: &[Command] = &[
         "clips (indexes; the copies land the time selection's length later, else just after the group's span)",
         duplicate_clips,
     ),
-    cmd("playlist.muteClips", "Mute clips", "", "", "clips (indexes), muted? (toggles when omitted)", mute_clips),
-    cmd("playlist.makeUnique", "Make clip unique", "", "", "clip (it gets its own copy of its pattern, or of its audio channel)", make_unique),
+    cmd(
+        "playlist.muteClips",
+        "Mute clips",
+        "",
+        "",
+        "clips (indexes), muted? (toggles when omitted), alone? (only these, not the rest of their clip groups)",
+        mute_clips,
+    ),
+    cmd(
+        "playlist.makeUnique",
+        "Make clip unique",
+        "",
+        "",
+        "clip (it gets its own copy of its pattern, its audio channel or its automation curve)",
+        make_unique,
+    ),
     cmd(
         "playlist.duplicateUnique",
         "Duplicate clip as unique",
@@ -324,8 +343,14 @@ pub(crate) fn clip_at(s: &Session, p: &Value) -> Result<(usize, Clip)> {
 
 fn duplicate_clip(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, clip) = clip_at(s, p)?;
+    let start = tick(p, "start").unwrap_or_else(|| clip.end()).min(MAX_TICK);
+    let track = index(p, "track", clip.track)?;
+    if track >= s.project.tracks.len() {
+        return Err(missing("track", track));
+    }
+    fits_track(&s.project, track, &clip.source)?;
     let clips = &mut s.edit().clips;
-    clips.push(Clip { start: clip.end().min(MAX_TICK), group: 0, ..clip });
+    clips.push(Clip { start, track, group: 0, ..clip });
     Ok(json!({"clip": clips.len() - 1}))
 }
 
@@ -336,8 +361,11 @@ fn slice_clip(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("tick {at} is not inside the clip ({}–{})", clip.start, clip.end())));
     }
     let automation = matches!(clip.source, ClipSource::Automation { .. });
-    let made = cut(s.edit(), &[i], &[at]);
-    let mut result = json!({"clip": made.last()});
+    let made = cut(s, &[i], &[at])?;
+    // The part that starts at the cut (a reversed clip cut in its sound can leave a silent one after it).
+    let from_cut = made.iter().copied().find(|j| *j != i && s.project.clips.get(*j).is_some_and(|c| c.start == at));
+    // It lists every new part too (a reversed clip cut in its sound can make two).
+    let mut result = json!({"clip": from_cut.or(made.last().copied()), "clips": made.iter().filter(|j| **j != i).collect::<Vec<_>>()});
     if automation {
         result["splitAfter"] = json!([i]);
     }
@@ -346,21 +374,38 @@ fn slice_clip(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Cut the selection at sorted song ticks and return its new indexes. Both halves
 /// of an automation clip keep its playback priority. Other tails go at the end.
-pub(crate) fn cut(project: &mut Project, list: &[usize], cuts: &[Tick]) -> Vec<usize> {
+pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<usize>> {
+    let reversed = split_reversed(s, list.iter().copied(), cuts)?;
+    let mut made = Vec::new();
+    // What each reversed clip plays of its sample, as the parts need it.
+    let sounds: Vec<Option<Sound>> = list.iter().map(|i| s.project.clips.get(*i).map(|c| s.sound(c))).collect();
+    // A marker part plays on into its pieces from as far as its sampler has read.
+    let session: &Session = s;
+    let read: Vec<_> = list
+        .iter()
+        .filter_map(|&i| Some((i, session.project.clips.get(i)?)))
+        .flat_map(|(i, clip)| cuts.iter().filter_map(move |&at| Some((i, at, session.continued_offset(clip, at)?))))
+        .collect();
+    let project = s.edit();
     let mut selected = Vec::new();
     let mut appended = Vec::new();
     let mut clips = Vec::with_capacity(project.clips.len() + list.len());
     for (i, clip) in project.clips.drain(..).enumerate() {
-        if list.binary_search(&i).is_err() {
+        let Ok(k) = list.binary_search(&i) else {
             clips.push(clip);
             continue;
-        }
+        };
+        let sound = sounds.get(k).copied().flatten().unwrap_or_else(|| Sound::whole(&clip));
         let start = clips.len();
         let mut from = clip.start;
         let inside = cuts.iter().copied().filter(|at| clip.start < *at && *at < clip.end());
         for to in inside.chain([clip.end()]) {
-            if let Some(part) = piece(&clip, from, to) {
-                if from == clip.start || matches!(clip.source, ClipSource::Automation { .. }) {
+            for mut part in pieces(&clip, sound, from, to) {
+                if let Some(&(.., offset)) = read.iter().find(|(j, at, _)| *j == i && *at == part.start) {
+                    resume(&mut part, offset);
+                }
+                made.extend(fresh(&reversed, i, &part, part.start));
+                if part.start == clip.start || matches!(clip.source, ClipSource::Automation { .. }) {
                     clips.push(part);
                 } else {
                     appended.push(part);
@@ -373,55 +418,254 @@ pub(crate) fn cut(project: &mut Project, list: &[usize], cuts: &[Tick]) -> Vec<u
     selected.extend(clips.len()..clips.len() + appended.len());
     clips.extend(appended);
     project.clips = clips;
-    selected
+    // (Each command that cuts does nothing after it.)
+    keep(s, &made)?;
+    Ok(selected)
 }
 
-/// The part of a clip that lies in the song from `from` to `to`, if any. What is cut away is cut
-/// from the source as well (the rest plays what it played), and takes the fade at its end with it.
+/// Has `part` play from `offset`, still on the source it was cut on if it had not been slipped off it.
+fn resume(part: &mut Clip, offset: Tick) {
+    if let Some(slice) = &mut part.audio.marker_slice
+        && slice.cut_offset == Some(part.offset)
+    {
+        slice.cut_offset = Some(offset);
+    }
+    part.offset = offset;
+}
+
+/// What a reversed audio clip plays of its sample ([`Session::sound`]), as [`pieces`] needs it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sound {
+    /// How many ticks from its start the clip plays the sample: it is silent after.
+    pub heard: Tick,
+    /// Where in the sample (as an offset, in ticks) the clip starts to play it backwards from.
+    pub top: f64,
+    /// How many ticks of offset the clip plays in a tick of song.
+    pub rate: f64,
+    /// What keeps it from being cut ([`split_reversed`]), if anything does.
+    pub bound: Option<Bound>,
+    /// The whole play of a clip that was trimmed, which its parts stay parts of.
+    pub untrimmed: Option<Untrimmed>,
+}
+
+/// Why no part of a reversed clip could play what the clip plays there: a part starts anew, and
+/// plays back from the top of its own length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Bound {
+    /// It reaches its sampler's loop and goes round it.
+    Loop,
+    /// Its sampler's pitch moves as it plays (an envelope or an LFO), and with it how far through
+    /// the sample it is.
+    Pitch,
+}
+
+impl Sound {
+    /// A clip that plays all through, from the end of its length back to its offset.
+    pub(crate) fn whole(clip: &Clip) -> Self {
+        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, bound: None, untrimmed: None }
+    }
+}
+
+/// The reversed clips of `clips` that a song tick of `cuts` lies inside, each with the song tick
+/// its sound ends at. Refuses one that no part of could play what it plays ([`Sound::bound`]).
+fn split_reversed(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> Result<Vec<(usize, Tick)>> {
+    let mut split = Vec::new();
+    for i in clips {
+        let Some(clip) = s.project.clips.get(i) else { continue };
+        if !clip.audio.reversed || !cuts.iter().any(|at| clip.start < *at && *at < clip.end()) {
+            continue;
+        }
+        let sound = s.sound(clip);
+        if let Some(bound) = sound.bound {
+            return Err(bound_by(i, bound));
+        }
+        split.push((i, clip.start.saturating_add(sound.heard.min(clip.len))));
+    }
+    Ok(split)
+}
+
+/// A part an edit left of a reversed clip it split ([`split_reversed`]), which starts its sampler
+/// anew: its clip's index, the song tick that clip's sound ended at, and where the part lay in the
+/// song before the edit moved it.
+struct Part {
+    clip: usize,
+    heard: Tick,
+    was: Tick,
+    part: Clip,
+}
+
+/// `part` of clip `i`, which the edit has start at song tick `start`, if it is a [`Part`] to check:
+/// any part of a clip `split` names, even one that starts where its clip did (the edit can cut
+/// the automation there as well, and so change what it starts with).
+fn fresh(split: &[(usize, Tick)], i: usize, part: &Clip, start: Tick) -> Option<Part> {
+    let &(_, heard) = split.iter().find(|(j, _)| *j == i)?;
+    Some(Part { clip: i, heard, was: part.start, part: Clip { start, ..part.clone() } })
+}
+
+/// Keeps an edit that split reversed clips only if each of the parts it left plays what its clip
+/// played there, in the song as the edit leaves it: it starts its sampler with the automation
+/// playing where it now starts, so it is bound as a clip of its own would be, and one that lay in
+/// the silence after its clip's sound must stay silent. A command checks once, when all its steps
+/// are done, and only the parts it really leaves; a refusal puts back the project
+/// ([`Session::execute`]), so a command changes nothing else before it.
+fn keep(s: &Session, parts: &[Part]) -> Result<()> {
+    let refused = parts.iter().find_map(|Part { clip: i, heard, was, part }| {
+        let sound = s.sound(part);
+        match sound.bound {
+            Some(bound) => Some(bound_by(*i, bound)),
+            None if was >= heard && sound.heard > 0 => Some(Error::BadParam(format!(
+                "clip {i} plays backwards into silence: cut there, a part could sound where it is silent, with the automation where that part starts (cut the clip after the automation changes, or play it forwards, first)"
+            ))),
+            None => None,
+        }
+    });
+    refused.map_or(Ok(()), Err)
+}
+
+/// Why clip `i` is not cut: `bound` keeps its parts from playing what it plays.
+fn bound_by(i: usize, bound: Bound) -> Error {
+    let (how, off) = match bound {
+        Bound::Loop => ("round its sampler's loop", "the loop"),
+        Bound::Pitch => ("while its sampler moves its pitch", "the sampler's pitch envelope and pitch LFO"),
+    };
+    Error::BadParam(format!("clip {i} plays backwards {how}: cut there, its parts could not play what it plays (turn {off} off, or play it forwards, first)"))
+}
+
+/// The parts of a clip that lie in the song from `from` to `to`: one, none, or for a reversed clip
+/// two ([`Sound`]). What is cut away is cut from the source as well (the rest plays what it
+/// played), and takes the fade at its end with it.
 /// A cut inside a fade leaves each side its share: the part that keeps the clip's end keeps the
 /// whole fade (too short to finish it, it stops at the level the fade had reached there), and the
 /// other part gets what is left of the fade, which so ends when it did.
 /// shortcut: that other part fades from (or to) silence, not from the level the fade had reached,
 /// so the level steps at the cut; give `AudioProps` a level to fade from if that is heard.
-pub(crate) fn piece(clip: &Clip, from: Tick, to: Tick) -> Option<Clip> {
+/// A reversed clip plays its sample from `sound.top` back to its offset and can then be silent. A
+/// part of it that starts inside that sound and runs on into the silence is two parts, one that
+/// plays the rest of the sound and a silent one, so the clip keeps its length: a clip can start
+/// its sample backwards from a point or end in silence, not both. The sounding one keeps the
+/// clip's fade out, which reaches silence past its end (`AudioProps::fade_out_past`) where the
+/// clip's did, so no level changes where the sound ends. (A clip that was trimmed can do both,
+/// so its parts stay parts of its whole play: `AudioProps::untrimmed`.)
+/// shortcut: of a trimmed clip whose sampler starts late (ENV DELAY), the part before a cut ends as
+/// much later, over the part after it; have it stop at the cut if that is heard.
+pub(crate) fn pieces(clip: &Clip, sound: Sound, from: Tick, to: Tick) -> Vec<Clip> {
+    let heard = clip.start.saturating_add(sound.heard.min(clip.len));
     let (start, end) = (clip.start.max(from), clip.end().min(to));
+    if clip.audio.reversed && sound.untrimmed.is_none() && clip.start < start && start < heard && heard < end {
+        let past = clip.audio.fade_out_past.saturating_add(clip.end() - heard);
+        let fades = |c: Clip| Clip { audio: AudioProps { fade_out: clip.audio.fade_out, fade_out_past: past, ..c.audio }, ..c };
+        let sounding = piece(clip, sound, heard, start, heard).map(fades);
+        return sounding.into_iter().chain(piece(clip, sound, heard, heard, end)).collect();
+    }
+    piece(clip, sound, heard, start, end).into_iter().collect()
+}
+
+/// The part of `clip` from `start` to `end` (inside it). Reversed, it starts at the clip's start,
+/// ends inside the sound (which ends at the song tick `heard`), or lies in the silence after it.
+fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Option<Clip> {
+    if end <= start {
+        return None;
+    }
+    // All of it is the clip as it is: nothing it plays is worked out again (a rounded `heard`
+    // would move a reversed clip's offset).
+    if (start, end) == (clip.start, clip.end()) {
+        return Some(clip.clone());
+    }
+    // What a reversed part leaves off at its end is silence: its fade goes on past its end, to
+    // reach silence where the clip's did (none, if all of it lay in that silence).
+    let silent_after = clip.audio.reversed && end >= heard && end < clip.end();
+    let past = clip.audio.fade_out_past.saturating_add(clip.end().saturating_sub(end));
+    let (fade_out, fade_out_past) = if silent_after {
+        if past < clip.audio.fade_out { (clip.audio.fade_out, past) } else { (0, 0) }
+    } else {
+        // (A fade that reached silence past the clip's end, cut short, ends at the part's end.)
+        let fade_out = match clip.end().saturating_sub(end) {
+            0 => clip.audio.fade_out,
+            cut => clip.audio.fade_out.saturating_sub(cut.saturating_add(clip.audio.fade_out_past)),
+        };
+        (fade_out, if end < clip.end() { 0 } else { clip.audio.fade_out_past })
+    };
     let sliced = matches!(clip.source, ClipSource::Automation { .. }) && (start != clip.start || end != clip.end());
+    let trims = (start - clip.start, clip.end().saturating_sub(end));
+    let fades = (clip.audio.fade_in.saturating_sub(trims.0), fade_out);
+    let untrimmed = if trims.0 == 0 { clip.audio.untrimmed } else { sound.untrimmed.map(|whole| whole.after(trims.0)) };
     let audio = AudioProps {
+        untrimmed,
         automation_trimmed: if sliced { Some(true) } else { clip.audio.automation_trimmed },
-        fade_in: clip.audio.fade_in.saturating_sub(start - clip.start),
-        fade_out: clip.audio.fade_out.saturating_sub(clip.end().saturating_sub(end)),
+        fade_in: fades.0,
+        fade_out,
+        fade_out_past,
+        // A part a marker cut made keeps its warp and fades.
+        marker_slice: clip.audio.marker_slice.map(|slice| slice.trimmed(&clip.audio, trims, fades, false)),
         ..clip.audio
     };
-    (end > start).then(|| Clip { start, len: end - start, offset: clip.offset.saturating_add(start - clip.start).min(MAX_TICK), audio, ..clip.clone() })
+    let offset = match untrimmed {
+        Some(_) => clip.offset,
+        None if clip.audio.reversed => offset_backwards(clip, sound, heard, (start, end)),
+        None => clip.offset.saturating_add(trims.0).min(MAX_TICK),
+    };
+    Some(Clip { start, len: end - start, offset, audio, ..clip.clone() })
+}
+
+/// The offset of the part of a reversed, never trimmed `clip` from `start` to `end` ([`piece`]).
+fn offset_backwards(clip: &Clip, sound: Sound, heard: Tick, (start, end): (Tick, Tick)) -> Tick {
+    let skipped = start - clip.start;
+    let offset = if end <= heard {
+        // It plays back from where the clip was in its sample at the part's end.
+        (sound.top - f64::from(end - clip.start) * sound.rate).round().clamp(0.0, f64::from(MAX_TICK)) as Tick
+    } else if skipped == 0 {
+        // (A part from the clip's start into the silence plays as the clip did.)
+        clip.offset
+    } else {
+        // In the silence: past the end of what the clip plays (as far past as it was), it stays silent.
+        clip.offset.saturating_add(skipped).max(sound.top.ceil().clamp(0.0, f64::from(MAX_TICK)) as Tick)
+    };
+    offset.min(MAX_TICK)
 }
 
 /// Replaces the song from `from` to `to` with `gap` ticks of silence: what lies in the range goes,
 /// clips across its edges are cut there, and everything after it (markers too) follows the change
 /// in length. With `from` equal to `to` nothing goes: the song opens up at that point. `whole`
 /// leaves every clip that starts before `from` as it is, uncut (only for opening up).
-/// Returns the original indexes after which a new automation half was inserted.
-fn ripple(project: &mut Project, from: Tick, to: Tick, gap: Tick, whole: bool) -> Vec<usize> {
+/// Returns the original indexes after which a new automation half was inserted, and the parts of
+/// reversed clips it split, for the command to [`keep`] when it is done.
+fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Result<(Vec<usize>, Vec<Part>)> {
+    let across = s.project.clips.iter().enumerate().filter(|(_, c)| !(whole && c.start < from)).map(|(i, _)| i).collect::<Vec<_>>();
+    let reversed = split_reversed(s, across, &[from, to])?;
+    let mut made = Vec::new();
+    let sounds: Vec<Sound> = s.project.clips.iter().map(|clip| s.sound(clip)).collect();
+    let project = s.edit();
     // (What is pushed past the end of time stops there.)
     let land = |at: Tick| at.saturating_sub(to).saturating_add(from).saturating_add(gap).min(MAX_TICK);
     let mut tails = Vec::new();
     let mut split = Vec::new();
-    for (i, clip) in std::mem::take(&mut project.clips).into_iter().enumerate() {
+    for (i, (clip, sound)) in std::mem::take(&mut project.clips).into_iter().zip(sounds).enumerate() {
         if whole && clip.start < from {
             project.clips.push(clip);
             continue;
         }
-        let tail = piece(&clip, to, Tick::MAX).map(|tail| Clip { start: land(tail.start), ..tail });
-        if let Some(head) = piece(&clip, 0, from) {
-            project.clips.push(head);
+        // (A reversed clip can leave a sounding and a silent part on either side: [`pieces`].)
+        let tail = pieces(&clip, sound, to, Tick::MAX);
+        // (What lies in the range goes, and is not checked.)
+        made.extend(tail.iter().filter_map(|part| fresh(&reversed, i, part, land(part.start))));
+        let mut tail = tail.into_iter().map(|tail| Clip { start: land(tail.start), ..tail }).peekable();
+        let head = pieces(&clip, sound, 0, from);
+        made.extend(head.iter().filter_map(|part| fresh(&reversed, i, part, part.start)));
+        let mut head = head.into_iter();
+        if let Some(first) = head.next() {
+            project.clips.push(first);
             // As in cut, keep both halves of a curve in playback order.
-            if matches!(clip.source, ClipSource::Automation { .. }) && tail.is_some() {
+            if matches!(clip.source, ClipSource::Automation { .. }) && tail.peek().is_some() {
                 split.push(i);
+                project.clips.extend(head);
                 project.clips.extend(tail);
             } else {
+                tails.extend(head);
                 tails.extend(tail);
             }
         } else {
-            project.clips.extend(tail);
+            project.clips.extend(tail.next());
+            tails.extend(tail);
         }
     }
     project.clips.extend(tails);
@@ -431,7 +675,7 @@ fn ripple(project: &mut Project, from: Tick, to: Tick, gap: Tick, whole: bool) -
     project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to >= from).for_each(|m| m.to = if m.to >= to { land(m.to) } else { from });
     // A change of time signature that the move took off its bar line goes on to the next.
     project.settle_signatures();
-    split
+    Ok((split, made))
 }
 
 /// `start` and `end` when the parameters name a range: both or neither, the end after the start.
@@ -484,27 +728,63 @@ fn select_span(s: &mut Session, p: &Value) -> Result<Value> {
 /// Copies the range to the clipboard (`copy`), takes it out of the song (`remove`), or both.
 fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Value> {
     let (from, to) = time_range(s, p)?;
+    let mut copied = None;
     if copy {
-        let clips = s.project.clips.iter().filter_map(|c| piece(c, from, to)).map(|c| Clip { start: c.start - from, ..c }).collect();
-        s.clips = Clipboard { clips, len: to - from, from: Some(s.project.clone()) };
+        // Only the parts it copies of a reversed clip it cuts are checked, where they lie.
+        let reversed = split_reversed(s, 0..s.project.clips.len(), &[from, to])?;
+        let mut made = Vec::new();
+        let mut parts = Vec::new();
+        for (i, clip) in s.project.clips.iter().enumerate() {
+            for part in pieces(clip, s.sound(clip), from, to) {
+                made.extend(fresh(&reversed, i, &part, part.start));
+                parts.push(part);
+            }
+        }
+        // They are checked as the copy plays them: with the automation parts copied with them, not
+        // the curves those were cut from. The song itself does not change.
+        if !made.is_empty() {
+            let song = Arc::clone(&s.project);
+            s.edit().clips = parts.clone();
+            let kept = keep(s, &made);
+            s.project = song;
+            kept?;
+        }
+        let clips = parts.into_iter().map(|part| Clip { start: part.start - from, ..part }).collect();
+        copied = Some(Clipboard { clips, len: to - from, from: Some(s.project.clone()), pattern_ids: s.pattern_ids.clone() });
     }
     if remove {
-        ripple(s.edit(), from, to, 0, false);
+        let (_, made) = ripple(s, from, to, 0, false)?;
+        keep(s, &made)?;
         s.view.arrange.time = None;
+    }
+    // (The clipboard changes only once nothing is refused.)
+    if let Some(copied) = copied {
+        s.clips = copied;
     }
     Ok(json!({"start": from, "end": to}))
 }
 
-/// Adds the clipboard's clips at `at`, the topmost on track `top` (its own when `None`): the rest
-/// keep their places below it, as far as there are tracks. Returns the new clips' indexes. A clip
-/// whose pattern, audio or automation clip is gone since it was copied is left out; with all of
-/// them gone, nothing is pasted and the command says so.
-fn place(s: &mut Session, at: Tick, top: Option<usize>, visible: bool) -> Result<Vec<usize>> {
+/// Resolve the clips and check their destinations before opening a gap. A clip whose pattern,
+/// audio or automation clip is gone since it was copied is left out, so its track need not be visible.
+fn landing(s: &Session, at: Tick, top: Option<usize>, visible: bool) -> Result<Vec<Clip>> {
     let first = s.clips.clips.iter().map(|c| c.track).min().unwrap_or(0);
     let last = s.project.tracks.len().saturating_sub(1);
     let then = s.clips.from.as_ref().unwrap_or(&s.project);
+    let mut moved = BTreeMap::<u64, usize>::new();
+    // A clipboard outlives the project. Only its original project shares the IDs it was copied with.
+    let same_project = s.clips.pattern_ids.same_project(&s.pattern_ids);
+    if same_project && !Arc::ptr_eq(&s.clips.pattern_ids, &s.pattern_ids) {
+        moved.extend(s.pattern_ids.iter().enumerate().map(|(index, &id)| (id, index)));
+    }
     let landed = |c: &Clip| {
-        let source = relocate(then, &s.project, &c.source)?;
+        let source = match c.source {
+            ClipSource::Pattern { index } if same_project => {
+                let id = s.clips.pattern_ids.get(index)?;
+                let index = if s.pattern_ids.get(index) == Some(id) { index } else { *moved.get(id)? };
+                ClipSource::Pattern { index }
+            }
+            _ => relocate(then, &s.project, &c.source)?,
+        };
         Some(Clip {
             source,
             start: c.start.saturating_add(at).min(MAX_TICK),
@@ -520,11 +800,15 @@ fn place(s: &mut Session, at: Tick, top: Option<usize>, visible: bool) -> Result
         fits_track(&s.project, clip.track, &clip.source)?;
         in_sight_of(s, visible, clip.track)?;
     }
+    Ok(copies)
+}
+
+fn place(s: &mut Session, copies: Vec<Clip>) -> Vec<usize> {
     let clips = &mut s.edit().clips;
     let from = clips.len();
     clips.extend(copies);
     crate::workspace::fresh_groups(clips, from);
-    Ok((from..clips.len()).collect())
+    (from..clips.len()).collect()
 }
 
 pub(crate) fn playhead(s: &Session) -> Tick {
@@ -538,14 +822,11 @@ fn paste_time(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("nothing is copied: copy some time or some clips first".into()));
     }
     let at = tick(p, "at").or(s.view.arrange.time.map(|time| time.0)).unwrap_or_else(|| playhead(s));
-    let visible = in_sight(p)?;
-    // (Refused before the song opens up: the clips land on their own tracks.)
-    let last = s.project.tracks.len().saturating_sub(1);
-    for clip in &s.clips.clips {
-        in_sight_of(s, visible, clip.track.min(last))?;
-    }
-    ripple(s.edit(), at, at, len, false);
-    let clips = place(s, at, None, visible)?;
+    let copies = landing(s, at, None, in_sight(p)?)?;
+    let (_, made) = ripple(s, at, at, len, false)?;
+    let clips = place(s, copies);
+    // The parts the song opened up are checked with the automation pasted into the gap.
+    keep(s, &made)?;
     let end = at.saturating_add(len).min(MAX_TICK);
     s.view.arrange.time = Some((at, end));
     Ok(json!({"start": at, "end": end, "clips": clips}))
@@ -554,7 +835,8 @@ fn paste_time(s: &mut Session, p: &Value) -> Result<Value> {
 /// Opens a gap as long as the range at its start; `whole` keeps the clips across it uncut.
 fn insert_silence(s: &mut Session, p: &Value, whole: bool) -> Result<Value> {
     let (from, to) = time_range(s, p)?;
-    let split = ripple(s.edit(), from, from, to - from, whole);
+    let (split, made) = ripple(s, from, from, to - from, whole)?;
+    keep(s, &made)?;
     let mut result = json!({"start": from, "end": to});
     if !split.is_empty() {
         result["splitAfter"] = json!(split);
@@ -565,18 +847,43 @@ fn insert_silence(s: &mut Session, p: &Value, whole: bool) -> Result<Value> {
 /// Every clip that sounds inside the range (with the rest of its group): the playlist selects them.
 fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, to) = time_range(s, p)?;
-    let inside = s.project.clips.iter().enumerate().filter(|(_, c)| c.start < to && c.end() > from).map(|(i, _)| i).collect();
+    let inside = s.project.clips.iter().enumerate().filter(|(_, c)| !c.frozen_original() && c.start < to && c.end() > from).map(|(i, _)| i).collect();
     let clips = crate::workspace::grouped(&s.project, inside, in_sight(p)?);
     Ok(select_clips(s, clips))
 }
 
+/// Add a clip to the disjoint spans already covered on its track. Only the nearest span to
+/// the left can cross its start. Each span we absorb leaves the map just once.
+fn cover(spans: &mut BTreeMap<Tick, Tick>, mut start: Tick, mut end: Tick) -> bool {
+    if let Some((&from, &to)) = spans.range(..=start).next_back()
+        && to > start
+    {
+        if to >= end {
+            // In a project supplied directly a clip can have zero length. It must be strictly inside.
+            return from < end;
+        }
+        start = from;
+    }
+    let mut overlaps = false;
+    while let Some((&from, &to)) = spans.range(start..end).next() {
+        spans.remove(&from);
+        end = end.max(to);
+        // An earlier zero-length clip at the new start gives way without overlapping.
+        overlaps |= to > start;
+    }
+    spans.insert(start, end);
+    overlaps
+}
+
 /// Later clips are drawn above earlier clips on their track. Hidden freeze originals occupy no layer.
 fn select_excess(s: &mut Session, exact: bool) -> Value {
-    let clips = &s.project.clips;
+    let mut stacks = BTreeSet::new();
+    let mut tracks = BTreeMap::new();
     let mut selected = Vec::new();
-    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
-        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.frozen_original());
-        if lower.any(|lower| if exact { (lower.start, lower.len) == (clip.start, clip.len) } else { lower.start < clip.end() && clip.start < lower.end() }) {
+    for (i, clip) in s.project.clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
+        let above =
+            if exact { !stacks.insert((clip.track, clip.start, clip.len)) } else { cover(tracks.entry(clip.track).or_default(), clip.start, clip.end()) };
+        if above {
             selected.push(i);
         }
     }
@@ -589,13 +896,18 @@ fn select_clips(s: &mut Session, clips: Vec<usize>) -> Value {
 }
 
 fn copy_clips(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
-    let list = clip_list(s, p)?;
+    let list = if cut { clips_to_remove(s, p)? } else { clip_list(s, p)? };
     let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
     let from = chosen().map(|c| c.start).min().unwrap_or(0);
     let len = chosen().map(Clip::end).max().unwrap_or(0).saturating_sub(from);
-    let clipboard = Clipboard { clips: chosen().map(|c| Clip { start: c.start - from, ..c.clone() }).collect(), len, from: Some(s.project.clone()) };
+    let clipboard = Clipboard {
+        clips: chosen().map(|c| Clip { start: c.start - from, ..c.clone() }).collect(),
+        len,
+        from: Some(s.project.clone()),
+        pattern_ids: s.pattern_ids.clone(),
+    };
     if cut {
-        remove_clips(s, p)?;
+        remove_at(s, &list);
     }
     s.clips = clipboard;
     Ok(json!({"copied": list.len()}))
@@ -606,7 +918,8 @@ fn paste_clips(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("no clips are copied: cut or copy some first".into()));
     }
     let top = p.get("track").filter(|track| !track.is_null()).map(|_| track_at(s, p)).transpose()?;
-    let clips = place(s, tick(p, "at").unwrap_or_else(|| playhead(s)), top, in_sight(p)?)?;
+    let copies = landing(s, tick(p, "at").unwrap_or_else(|| playhead(s)), top, in_sight(p)?)?;
+    let clips = place(s, copies);
     Ok(json!({"clips": clips}))
 }
 
@@ -821,23 +1134,29 @@ fn in_sight_of(s: &Session, visible: bool, track: usize) -> Result<()> {
 }
 
 /// Moves a group of clips in time and across tracks. The group keeps its shape: it stops as a
-/// whole at the start of the song and at the first and last track.
+/// whole at the start and the end of the song and at the first and last track.
 fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
     let list = clip_list(s, p)?;
     let delta = |key: &str| crate::commands::delta(p, key);
     let last = i64::try_from(s.project.tracks.len().saturating_sub(1)).unwrap_or(i64::MAX);
     let track = |c: &Clip| i64::try_from(c.track).unwrap_or(i64::MAX);
     let chosen = || list.iter().filter_map(|i| s.project.clips.get(*i));
-    let first_start = chosen().map(|c| i64::from(c.start)).min().unwrap_or(0);
+    let (first_start, last_start) = (chosen().map(|c| i64::from(c.start)).min().unwrap_or(0), chosen().map(|c| i64::from(c.start)).max().unwrap_or(0));
     let (top, bottom) = (chosen().map(track).min().unwrap_or(0), chosen().map(track).max().unwrap_or(0));
-    let (dstart, dtrack) = (delta("dstart").max(-first_start), delta("dtrack").min(last.saturating_sub(bottom)).max(-top));
+    let dstart = delta("dstart").min(i64::from(MAX_TICK) - last_start).max(-first_start);
+    let dtrack = delta("dtrack").min(last.saturating_sub(bottom)).max(-top);
     // Nothing to do is not an edit (a drag held against the edge asks for this every frame).
     if dstart != 0 || dtrack != 0 {
         if dtrack != 0 {
             let visible = in_sight(p)?;
-            for clip in chosen() {
+            let began = s.gesture_base("playlist.moveClips", p);
+            for (i, clip) in list.iter().filter_map(|i| Some((*i, s.project.clips.get(*i)?))) {
                 let to = track(clip).saturating_add(dtrack).clamp(0, last) as usize;
-                fits_track(&s.project, to, &clip.source)?;
+                // A drag may bring a clip back to the track it took it from, locked or not.
+                let home = began.and_then(|began| began.clips.get(i)).is_some_and(|from| from.track == to && from.source == clip.source);
+                if !home {
+                    fits_track(&s.project, to, &clip.source)?;
+                }
                 in_sight_of(s, visible, to)?;
             }
         }
@@ -884,14 +1203,22 @@ fn quantize_clips(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"quantized": moved.len()}))
 }
 
+fn clips_to_remove(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))
+}
+
 fn remove_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
+    let list = clips_to_remove(s, p)?;
+    remove_at(s, &list);
+    Ok(json!({"removed": list.len()}))
+}
+
+fn remove_at(s: &mut Session, list: &[usize]) {
     let mut at = 0;
     s.edit().clips.retain(|_| {
         at += 1;
         list.binary_search(&(at - 1)).is_err()
     });
-    Ok(json!({"removed": list.len()}))
 }
 
 /// Copies a group of clips later by the length of the time selection, else to just after the span
@@ -913,7 +1240,7 @@ fn duplicate_clips(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Mutes or unmutes a group of clips; with no `muted`, unmutes when all are muted, else mutes.
 fn mute_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clip_list(s, p)?;
+    let list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
     let all = list.iter().all(|i| s.project.clips.get(*i).is_some_and(|c| c.muted));
     let muted = flag(p, "muted")?.unwrap_or(!all);
     let clips = &mut s.edit().clips;
@@ -923,18 +1250,20 @@ fn mute_clips(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"muted": muted}))
 }
 
-/// Gives a pattern clip its own copy of its pattern, or an audio clip its own copy of its channel
-/// (the same file, its own settings), and selects the copy, so editing it leaves the other clips
-/// of that source alone. The clip keeps its place, trim and fades.
+/// Gives a pattern clip its own copy of its pattern, an audio clip its own copy of its channel
+/// (the same file, its own settings), or an automation clip its own copy of its curve, and selects
+/// the pattern or channel copy, so editing it leaves the other clips of that source alone. The
+/// clip keeps its place, trim and fades.
 fn make_unique(s: &mut Session, p: &Value) -> Result<Value> {
     let (i, clip) = clip_at(s, p)?;
     if clip.audio.frozen != 0 {
         return Err(Error::BadParam("unfreeze the track before making its clip unique".into()));
     }
-    if let ClipSource::Audio { channel } = clip.source {
-        return unique_channel(s, i, clip.track, channel);
-    }
-    let ClipSource::Pattern { index } = clip.source else { return Err(Error::BadParam(format!("clip {i} is neither a pattern nor an audio clip"))) };
+    let index = match clip.source {
+        ClipSource::Audio { channel } => return unique_channel(s, i, clip.track, channel),
+        ClipSource::Automation { index } => return unique_curve(s, i, clip.track, index),
+        ClipSource::Pattern { index } => index,
+    };
     let clone = ALL.iter().find(|c| c.id == "pattern.clone").ok_or_else(|| Error::UnknownCommand("pattern.clone".into()))?;
     let made = (clone.run)(s, &json!({"pattern": index}))?;
     let pattern = made["pattern"].as_u64().ok_or_else(|| Error::NotFound("the cloned pattern".into()))? as usize;
@@ -964,6 +1293,30 @@ fn duplicate_unique(s: &mut Session, p: &Value) -> Result<Value> {
     let copy = clips.len() - 1;
     let made = make_unique(s, &json!({"clip": copy}))?;
     Ok(json!({"clip": copy, "pattern": made["pattern"]}))
+}
+
+/// Points automation clip `i` at a copy of curve `index`, added at the end of the automation
+/// list under a numbered name, so its points can change without moving the other clips' curve.
+fn unique_curve(s: &mut Session, i: usize, track: usize, index: usize) -> Result<Value> {
+    let curve = s.project.automation.get(index).ok_or_else(|| missing("automation clip", index))?;
+    let made = s.project.automation.len();
+    let mut number = made + 1;
+    let name = loop {
+        let name = format!("{} #{number}", curve.name);
+        if !s.project.automation.iter().any(|other| other.name == name) {
+            break name;
+        }
+        number += 1;
+    };
+    let copy = AutomationClip { name, favorite: false, ..curve.clone() };
+    let source = ClipSource::Automation { index: made };
+    fits_track(&s.project, track, &source)?;
+    let project = s.edit();
+    project.automation.push(copy);
+    if let Some(clip) = project.clips.get_mut(i) {
+        clip.source = source;
+    }
+    Ok(json!({"automation": made}))
 }
 
 /// Points audio clip `i` at a copy of channel `id`, placed after it in the rack. Unlike
@@ -1015,7 +1368,8 @@ fn shift(s: &mut Session, p: &Value, insert: bool) -> Result<Value> {
     let from = tick(p, "tick").ok_or_else(|| Error::BadParam("'tick' is required".into()))?;
     let len = tick(p, "len").filter(|l| *l > 0).ok_or_else(|| Error::BadParam("'len' (ticks, more than 0) is required".into()))?;
     let (to, gap) = if insert { (from, len) } else { (from.saturating_add(len), 0) };
-    ripple(s.edit(), from, to, gap, false);
+    let (_, made) = ripple(s, from, to, gap, false)?;
+    keep(s, &made)?;
     Ok(Value::Null)
 }
 
@@ -1054,11 +1408,13 @@ fn place_marker(project: &mut Project, mut marker: Marker, p: &Value, opening: b
     let at = marker.tick;
     if signature && at == 0 && !opening {
         (project.beats_per_bar, project.beat_unit) = (marker.numerator, marker.denominator);
+        // Every arrangement counts its bars from the project's own signature.
+        project.settle_every_signature();
     } else {
         project.markers.push(marker);
         project.markers.sort_by_key(|m| m.tick);
+        project.settle_signatures();
     }
-    project.settle_signatures();
     // The sorts are stable, so the marker pushed last is the last of its sort on its tick (a
     // signature marker may have settled onto it since).
     Ok(project.markers.iter().rposition(|m| m.tick == at && (m.kind == MarkerKind::Signature) == signature))
@@ -1300,11 +1656,14 @@ fn fill_steps(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"steps": (offset..steps).step_by(every as usize).count()}))
 }
 
-/// Sends the channel to the first mixer track nothing else feeds and names the track after it.
+/// Sends the channel to the first mixer track nothing else feeds (no channel, send, Playlist track,
+/// metronome or live input) and names the track after it.
 fn route_to_free(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "channel", s.channel)?;
+    let mut used = crate::routing::fed_from_outside(s);
     let project = s.edit();
-    let used: Vec<usize> = project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert).collect();
+    used.extend(project.channels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.insert));
+    used.extend(project.mixer.iter().flat_map(|track| &track.sends).map(|send| send.to));
     let free = (1..project.mixer.len()).find(|m| !used.contains(m)).ok_or_else(|| Error::BadParam("every mixer track is in use".into()))?;
     let channel = project.channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     channel.insert = free;
@@ -1346,7 +1705,7 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(beats) = num(p, "beats_per_bar") {
         project.beats_per_bar = beats.clamp(1.0, 32.0) as u32;
-        project.settle_signatures();
+        project.settle_every_signature();
     }
     Ok(json!({"title": project.title, "beats_per_bar": project.beats_per_bar}))
 }
@@ -1370,17 +1729,18 @@ fn tap_tempo(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"taps": s.taps.len(), "bpm": s.project.tempo}))
 }
 
-/// Channels with no notes in any pattern and no audio clip: selects the first and lists them all.
+/// Channels with no notes in any pattern, their own or those of a channel they are layered under,
+/// and no audio clip: selects the first and lists them all.
 fn select_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let project = &s.project;
+    let played = crate::chansettings::played(project);
     let unused: Vec<usize> = project
         .channels
         .iter()
         .enumerate()
         .filter(|(_, ch)| {
-            let notes = project.patterns.iter().any(|p| p.notes.get(&ch.id).is_some_and(|n| !n.is_empty()));
             let audio = project.all_clips().any(|c| c.source == ClipSource::Audio { channel: ch.id });
-            !notes && !audio
+            !played.contains(&ch.id) && !audio
         })
         .map(|(i, _)| i)
         .collect();
@@ -1420,6 +1780,31 @@ mod tests {
             assert_eq!(run(&mut s, id, json!({}))["clips"], json!(expected));
             assert_eq!(s.view.composer.select.take(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_clip_bridging_earlier_clips_covers_the_gaps_for_later_layers() {
+        let mut s = Session::default();
+        // The rightmost clip was drawn first. The fourth reaches across both gaps.
+        for (start, len) in [(600, 120), (0, 120), (240, 120), (48, 600), (360, 24), (720, 24), (48, 24), (48, 600)] {
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": start, "len": len}));
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 4, 6, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([7]));
+    }
+
+    #[test]
+    fn an_empty_clip_overlaps_only_strictly_inside_another_in_either_order() {
+        let mut s = Session::default();
+        // Loading a file clamps lengths. An in-memory project can have empty clips.
+        for (start, len) in [(48, 0), (48, 24), (48, 0), (60, 0), (72, 0), (72, 24), (120, 0), (108, 24)] {
+            run(&mut s, "playlist.addClip", json!({"start": start}));
+            if let Some(clip) = s.edit().clips.last_mut() {
+                clip.len = len;
+            }
+        }
+        assert_eq!(run(&mut s, "playlist.selectOverlapping", json!({}))["clips"], json!([3, 7]));
+        assert_eq!(run(&mut s, "playlist.selectStacked", json!({}))["clips"], json!([2]));
     }
 
     #[test]
@@ -1738,6 +2123,35 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_left_no_room_by_its_parents_arpeggio_starts_nothing_at_a_cut() {
+        use loopcraft_audio::{PlayMode, render_span};
+        use loopcraft_project::PPQ;
+        let mut s = Session::default();
+        let mut synth = || run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].as_u64().unwrap() as usize;
+        let (parent, child) = (synth(), synth());
+        // The parent is heard on the left, the child on the right.
+        s.edit().channels[parent].pan = -1.0;
+        s.edit().channels[child].pan = 1.0;
+        run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+        run(&mut s, "channel.settings", json!({"channel": parent, "arp": "up", "arp_rate": "1 step"}));
+        run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 12}));
+        run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 64, "len": 2 * PPQ}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 2 * PPQ}));
+        run(&mut s, "options.playCutNotes", json!({"on": true}));
+        let render = |s: &Session| render_span(s.project.clone(), s.bank(), 8000, PlayMode::Song, Some((0, 2 * PPQ)), 0.0).0.channels;
+        // The child's chord while its first key is held: both keys, with room or without.
+        let first = |s: &Session| render(s)[1][..200].iter().map(|v| v * v).sum::<f32>();
+        let roomy = first(&s);
+        // The parent's arpeggio and its echoes take every event the first key becomes.
+        run(&mut s, "channel.settings", json!({"channel": parent, "echoes": 16}));
+        let full = first(&s);
+        assert!(roomy > 0.01 && full > roomy * 0.9, "the child still plays the first key: {full} against {roomy}");
+        let whole = render(&s);
+        run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 6}));
+        assert!(render(&s) == whole, "the cut starts nothing the unsliced chord does not play");
+    }
+
+    #[test]
     fn sliced_layers_end_at_each_instruments_note_off() {
         use loopcraft_audio::{PlayMode, render_span, ticks_to_secs};
         use loopcraft_project::PPQ;
@@ -1891,6 +2305,17 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_stops_with_clips_held_at_the_end_of_the_song() {
+        let mut s = Session::default();
+        for start in [0, 384] {
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": start, "pattern": 0}));
+        }
+        let moved = run(&mut s, "playlist.cursorLater", json!({"tick": 0, "track": 0, "clips": [0, 1], "step": MAX_TICK}));
+        assert_eq!(moved["cursor"], json!([MAX_TICK - 384, 0]));
+        assert_eq!(spans(&s), [(0, MAX_TICK - 384), (0, MAX_TICK)]);
+    }
+
+    #[test]
     fn clip_groups_move_duplicate_mute_and_go() {
         let mut s = Session::default();
         for (track, start) in [(0, 0), (1, 384), (2, 768)] {
@@ -1903,10 +2328,24 @@ mod tests {
         let moved = run(&mut s, "playlist.moveClips", json!({"clips": [0, 1], "dstart": -5000, "dtrack": -9}));
         assert_eq!((moved["dstart"].as_i64(), moved["dtrack"].as_i64()), (Some(-96), Some(-2)));
         assert_eq!(spans(&s), [(0, 0), (1, 384), (2, 768)]);
+        // And at the end of the song, reporting how far it went.
+        let moved = run(&mut s, "playlist.moveClips", json!({"clips": [0, 1], "dstart": MAX_TICK}));
+        assert_eq!(moved["dstart"].as_i64(), Some(i64::from(MAX_TICK) - 384));
+        assert_eq!(spans(&s), [(0, MAX_TICK - 384), (1, MAX_TICK), (2, 768)]);
+        run(&mut s, "playlist.moveClips", json!({"clips": [0, 1], "dstart": -1e12}));
         let last = s.project.tracks.len() - 1;
         run(&mut s, "playlist.moveClips", json!({"clips": [0, 1], "dtrack": 1e12}));
         assert_eq!(spans(&s), [(last - 1, 0), (last, 384), (2, 768)]);
         run(&mut s, "playlist.moveClips", json!({"clips": [0, 1], "dtrack": -1e12}));
+        // A drag brings a clip back to the locked track it left, which takes nothing else, and leaves no undo step.
+        run(&mut s, "playlist.track", json!({"track": 0, "locked": true}));
+        let steps = s.undo.len();
+        let drag = |dtrack: i32, key: &str| json!({"clips": [0], "dtrack": dtrack, "drag": key});
+        run(&mut s, "playlist.moveClips", drag(3, "a"));
+        assert!(s.execute("playlist.moveClips", &drag(-3, "b")).is_err(), "another drag began elsewhere");
+        run(&mut s, "playlist.moveClips", drag(-3, "a"));
+        assert_eq!((spans(&s)[0].0, s.undo.len()), (0, steps));
+        run(&mut s, "playlist.track", json!({"track": 0, "locked": false}));
         // A move that goes nowhere is not an undo step.
         let revision = s.revision;
         run(&mut s, "playlist.moveClips", json!({"clips": [0, 1], "dstart": -1, "dtrack": -1}));
@@ -2239,6 +2678,92 @@ mod tests {
     }
 
     #[test]
+    fn paste_time_checks_only_tracks_where_a_clip_will_land() {
+        let mut s = Session::default();
+        for track in 0..2 {
+            run(&mut s, "pattern.add", json!({"name": "Twin"}));
+            run(&mut s, "playlist.addClip", json!({"track": track, "pattern": track + 1, "start": 0}));
+        }
+        assert_eq!(s.project.patterns[1], s.project.patterns[2]);
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 1]}));
+        run(&mut s, "playlist.groupTracks", json!({"from": 1, "to": 1}));
+        run(&mut s, "playlist.trackGroup", json!({"group": 1, "folded": true}));
+        let paste = json!({"at": 0, "inSight": true});
+        let before = s.project.clone();
+        assert!(matches!(s.execute("playlist.pasteTime", &paste), Err(Error::BadParam(_))));
+        assert_eq!(s.project, before);
+
+        run(&mut s, "pattern.remove", json!({"pattern": 2}));
+        let paste_survivor = |s: &mut Session| {
+            let result = run(s, "playlist.pasteTime", paste.clone());
+            assert_eq!(result["clips"], json!([1]));
+            assert_eq!(s.project.clips[0].start, s.clips.len);
+            assert_eq!((s.project.clips[1].track, s.project.clips[1].start), (0, 0));
+        };
+        paste_survivor(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+
+        // A failed script restores the song the copies came from, including which twin was deleted.
+        let failing = "file.new {}\nplaylist.moveTrack {\"track\": 9999, \"to\": 0}";
+        assert!(matches!(s.execute("script.run", &json!({"text": failing})), Err(Error::Io(reason)) if reason.starts_with("line 2:")));
+        paste_survivor(&mut s);
+    }
+
+    #[test]
+    fn paste_time_does_not_substitute_an_equal_pattern() {
+        for removed in [1, 2] {
+            let mut s = Session::default();
+            for track in 0..2 {
+                run(&mut s, "pattern.add", json!({"name": "Twin"}));
+                run(&mut s, "playlist.addClip", json!({"track": track, "pattern": track + 1, "start": 0}));
+            }
+            run(&mut s, "playlist.copyTime", json!({"start": 0, "end": 192}));
+            run(&mut s, "pattern.remove", json!({"pattern": removed}));
+            let result = run(&mut s, "playlist.pasteTime", json!({"at": 0}));
+            assert_eq!(result["clips"], json!([1]));
+            assert_eq!(s.project.clips[0].start, 192);
+            assert_eq!(s.project.clips[1].track, 2 - removed);
+            assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 1 });
+        }
+    }
+
+    #[test]
+    fn copied_patterns_follow_the_project_in_history() {
+        for redo in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "playlist.addClip", json!({"track": 0, "pattern": 0, "start": 0}));
+            // The script replaces an unsaved project with another. The two have equal patterns
+            // but distinct IDs, and going back and forth leaves the clipboard in hand.
+            let script = "file.new {}\nplaylist.addClip {\"track\": 0, \"pattern\": 0, \"start\": 192}";
+            run(&mut s, "script.run", json!({"text": script}));
+            if redo {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+            let step = if redo { "edit.redo" } else { "edit.undo" };
+            assert_eq!(run(&mut s, step, json!({}))["changed"], true);
+            let pasted = run(&mut s, "playlist.pasteClips", json!({"at": 384}));
+            assert_eq!(pasted["clips"], json!([1]));
+            assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 0 });
+        }
+    }
+
+    #[test]
+    fn copied_patterns_survive_reopening_the_project() {
+        let mut s = Session::default();
+        run(&mut s, "pattern.add", json!({"name": "Verse"}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "pattern": 1, "start": 0}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+        let saved = (*s.project).clone();
+        s.replace_project(saved, None);
+        for command in ["playlist.pasteClips", "playlist.pasteTime"] {
+            let result = run(&mut s, command, json!({"at": 0}));
+            let pasted = result["clips"][0].as_u64().unwrap() as usize;
+            assert_eq!(s.project.clips[pasted].source, ClipSource::Pattern { index: 1 });
+        }
+    }
+
+    #[test]
     fn pasted_clips_find_what_they_played_or_stay_away() {
         let mut s = Session::default();
         for name in ["A", "B", "C"] {
@@ -2551,6 +3076,63 @@ mod tests {
         assert_eq!((&clip.source, clip.offset, clip.len), (&ClipSource::Pattern { index: 1 }, 0, 384));
         s.edit().clips[0].source = ClipSource::Automation { index: 0 };
         assert!(s.execute("playlist.setClip", &swap).is_err());
+    }
+
+    #[test]
+    fn an_automation_clip_gets_its_own_curve() {
+        let mut s = Session::default();
+        run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "filter"}));
+        run(&mut s, "automation.add", json!({"target": {"type": "effect-param", "insert": 1, "slot": 0, "param": 1}, "place": true}));
+        run(&mut s, "automation.points", json!({"automation": 0, "points": [[0, 0.0], [384, 1.0]]}));
+        s.edit().automation[0].favorite = true;
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 1536}));
+        s.edit().clips[1].offset = 96;
+        let placed = s.project.clips[1].clone();
+        assert_eq!(placed.source, ClipSource::Automation { index: 0 });
+        let before = s.project.clone();
+
+        assert_eq!(run(&mut s, "playlist.makeUnique", json!({"clip": 1})), json!({"automation": 1}));
+        assert_eq!(s.project.automation.len(), 2);
+        let clip = &s.project.clips[1];
+        assert_eq!((&clip.source, clip.start, clip.len, clip.offset), (&ClipSource::Automation { index: 1 }, placed.start, placed.len, placed.offset));
+        let (a, b) = (&s.project.automation[0], &s.project.automation[1]);
+        assert_eq!((&b.target, &b.points, &b.lfo, b.color), (&a.target, &a.points, &a.lfo, a.color), "the same curve");
+        assert!(b.name != a.name && !b.favorite, "{}", b.name);
+
+        run(&mut s, "automation.points", json!({"automation": 1, "points": [[0, 0.5]]}));
+        assert_eq!(s.project.automation[0], before.automation[0], "the other placement's curve is untouched");
+        assert_eq!((s.project.automation[1].points.len(), &s.project.clips[0]), (1, &before.clips[0]));
+        let dir = std::env::temp_dir().join(format!("loopcraft-unique-curve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.loopproj");
+        run(&mut s, "file.saveAs", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "file.open", json!({"path": path}));
+        assert_eq!((&opened.project.automation, &opened.project.clips), (&s.project.automation, &s.project.clips), "a save and reopen keeps both curves");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((&s.project.automation, &s.project.clips), (&before.automation, &before.clips), "one undo step");
+
+        let track = s.project.clips[1].track;
+        s.edit().tracks[track].locked = true;
+        let refused = s.execute("playlist.makeUnique", &json!({"clip": 1})).unwrap_err();
+        assert!(refused.to_string().contains("locked to its content"), "{refused}");
+        assert_eq!((&s.project.automation, &s.project.clips), (&before.automation, &before.clips), "a refusal leaves nothing behind");
+    }
+
+    #[test]
+    fn unique_automation_curve_names_survive_deletion() {
+        let mut s = Session::default();
+        run(&mut s, "automation.add", json!({"name": "Cutoff", "target": {"type": "tempo"}, "place": true}));
+        run(&mut s, "automation.add", json!({"name": "Other", "target": {"type": "tempo"}}));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 384}));
+        run(&mut s, "playlist.makeUnique", json!({"clip": 1}));
+        run(&mut s, "automation.remove", json!({"automation": 1}));
+        run(&mut s, "playlist.makeUnique", json!({"clip": 0}));
+        assert_eq!(s.project.automation[1].name, "Cutoff #3");
+        assert_eq!(s.project.automation[2].name, "Cutoff #4");
     }
 
     #[test]
@@ -3042,6 +3624,27 @@ mod tests {
     }
 
     #[test]
+    fn a_new_project_signature_settles_the_changes_of_every_arrangement() {
+        // Each way of changing the project's own signature, made while another arrangement is
+        // shown: the 7/8 change of arrangement B stays on a bar line, so the project saves as it
+        // plays and opens again unrepaired.
+        for (id, p) in [
+            ("pattern.timeSignature", json!({"numerator": 5, "denominator": 4})),
+            ("marker.signature", json!({"bar": 1, "numerator": 5, "denominator": 4})),
+            ("options.project", json!({"beats_per_bar": 5})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "arrangement.add", json!({"name": "B"}));
+            run(&mut s, "marker.signature", json!({"bar": 3, "numerator": 7, "denominator": 8}));
+            run(&mut s, "arrangement.select", json!({"arrangement": 0}));
+            run(&mut s, id, p);
+            let mut reopened = (*s.project).clone();
+            assert_eq!(reopened.sanitise(), Vec::<String>::new(), "{id}");
+            assert!(reopened == *s.project, "{id}");
+        }
+    }
+
+    #[test]
     fn a_signature_for_the_time_selection_gives_the_song_after_it_its_own_back() {
         let signatures =
             |s: &Session| s.project.markers.iter().filter(|m| m.kind == MarkerKind::Signature).map(|m| (m.tick, m.name.clone())).collect::<Vec<_>>();
@@ -3225,6 +3828,23 @@ mod tests {
     }
 
     #[test]
+    fn a_free_mixer_track_is_one_nothing_plays_into() {
+        let mut s = Session::default();
+        // Four channels on tracks 1 to 4, which send to a reverb on 5 and a delay on 6.
+        run(&mut s, "file.newFromTemplate", json!({"template": "synth-sketch"}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 7}));
+        run(&mut s, "arrangement.add", json!({}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 8}));
+        run(&mut s, "mixer.sidechain", json!({"insert": 4, "to": 9}));
+        run(&mut s, "options.set", json!({"metronome_track": 10, "monitor_track": 11}));
+        run(&mut s, "options.monitorInput", json!({"on": true}));
+        let buses = s.project.mixer[5..12].to_vec();
+        let extra = run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Harp"}))["channel"].as_u64().unwrap();
+        assert_eq!(run(&mut s, "channel.routeToFree", json!({"channel": extra}))["insert"], 12);
+        assert_eq!((s.project.mixer[12].name.as_str(), &s.project.mixer[5..12]), ("Harp", &buses[..]), "the tracks in use keep their names");
+    }
+
+    #[test]
     fn selected_channels_route_to_one_track_or_a_run_of_tracks() {
         let mut s = Session::default();
         let inserts = |s: &Session| s.project.channels.iter().take(3).map(|c| c.insert).collect::<Vec<_>>();
@@ -3324,6 +3944,21 @@ mod tests {
         // They are the rack's selection: one delete leaves the channel in use.
         run(&mut s, "channel.remove", json!({}));
         assert_eq!(s.project.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Clap"]);
+    }
+
+    #[test]
+    fn a_channel_layered_under_one_with_notes_is_not_unused() {
+        let mut s = Session::default();
+        // The kick plays the clap, which plays the hat; the snare plays a channel, but nothing plays the snare.
+        let spare = run(&mut s, "channel.add", json!({"kind": "sampler"}))["channel"].clone();
+        for (channel, child) in [(0, json!(1)), (1, json!(2)), (3, spare.clone())] {
+            run(&mut s, "channel.layer", json!({"channel": channel, "children": [child]}));
+        }
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 0}));
+        let kept = s.project.channels[..3].to_vec();
+        assert_eq!(run(&mut s, "channel.selectUnused", json!({}))["channels"], json!([3, spare]));
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!(s.project.channels, kept, "the delete leaves what the kick plays");
     }
 
     /// The group id of each track, from the first.

@@ -201,6 +201,8 @@ struct Pass {
     before: Option<Arc<Project>>,
     /// Playlist positions and pattern offsets used by a take over the song.
     song: Option<SongTake>,
+    /// The undo key of the take's events (`record.pass` with its `drag`).
+    key: Option<String>,
 }
 
 fn note_counts(project: &Project, pattern: usize) -> BTreeMap<u32, usize> {
@@ -339,6 +341,26 @@ impl PartialEq for HeldChannel {
 }
 
 impl Live {
+    /// The undo key of the take of notes in progress, if it has one: what else it records joins its step.
+    pub(crate) fn take_key(&self) -> Option<&str> {
+        self.pass.as_ref().and_then(|pass| pass.key.as_deref())
+    }
+
+    /// The take in progress has a step that begins at `before` (what it recorded first may have been
+    /// automation): cancelling it goes back there.
+    pub(crate) fn take_began(&mut self, before: &Arc<Project>) {
+        if let Some(pass) = &mut self.pass {
+            pass.before.get_or_insert_with(|| before.clone());
+        }
+    }
+
+    /// The step that began at `was` begins at `now`: a take in progress it is of goes back there.
+    pub(crate) fn take_begins_at(&mut self, was: &Arc<Project>, now: &Arc<Project>) {
+        if let Some(before) = self.pass.as_mut().and_then(|pass| pass.before.as_mut()).filter(|before| Arc::ptr_eq(before, was)) {
+            *before = now.clone();
+        }
+    }
+
     /// A nonzero ID to distinguish live notes sharing a channel and pitch.
     pub fn next_strike(&mut self) -> u64 {
         self.last_strike = self.last_strike.wrapping_add(1).max(1);
@@ -380,6 +402,11 @@ impl Live {
     /// Whether a note take is still open (cancelling discards it immediately).
     pub fn recording_pass(&self) -> bool {
         self.pass.as_ref().is_some_and(|pass| pass.pattern.is_some())
+    }
+
+    /// The pattern the open take records into, which stays put when another is selected.
+    pub fn recording_pattern(&self) -> Option<usize> {
+        self.pass.as_ref().and_then(|pass| pass.pattern)
     }
 
     pub(crate) fn follow_patterns(&mut self, now: &impl Fn(usize) -> Option<usize>) {
@@ -656,6 +683,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
             ahead: BTreeMap::new(),
             before: None,
             song,
+            key: p.get("drag").and_then(Value::as_str).map(|d| format!("record.pass:{d}")),
         });
     }
     if p.get("key").is_some() {
@@ -738,12 +766,14 @@ fn as_step(s: &mut Session, event: &Value, pass: Option<&mut Pass>, played: Opti
 fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
     s.with_renderer(Renderer::stop);
     s.live.cancelled = true;
-    // Only a take whose step is still in the history can be undone.
-    let before = s.live.pass.take().and_then(|pass| pass.before).filter(|before| s.undo.iter().any(|(old, ..)| Arc::ptr_eq(old, before)));
-    if let Some(before) = &before {
-        while !Arc::ptr_eq(&s.project, before) && s.step_history(true) {}
+    // Only a take whose step is still in the history can be undone. The steps are counted first: a
+    // step may bring the project back as a copy (with the plugin settings stored since), not as `before`.
+    let before = s.live.pass.take().and_then(|pass| pass.before);
+    let at = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, &before)));
+    for _ in 0..at.map_or(0, |at| s.undo.len() - at) {
+        s.step_history(true);
     }
-    Ok(json!({"notes": before.is_some()}))
+    Ok(json!({"notes": at.is_some()}))
 }
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.
